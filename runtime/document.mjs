@@ -576,9 +576,10 @@ export function createDocumentView(host) {
   }
   function prototypeViewport(id,node,block,resizeFrame){
     usedPreviews.add(id);
-    const key=JSON.stringify([node?.id,node?.width,node?.height,block.selector,block.height,host.bundle().sourcesSignature,host.bundle().resources?.[node?.id],host.model().edges.filter(edge=>edge.from===node?.id)]);
+    const resource=host.bundle().resources?.[node?.id];
+    const key=JSON.stringify([node?.id,node?.width,node?.height,block.selector,block.height,host.bundle().sourcesSignature,host.model().edges.filter(edge=>edge.from===node?.id)]);
     let cached=cache.get(id);
-    if(!cached||cached.key!==key){cached?.dispose?.();const viewport=el('div','doc-prototype-viewport');cached={key,viewport,...(node?host.mountPrototype(node,viewport,block,{resizeFrame:host.readonly?undefined:resizeFrame}):{})};cache.set(id,cached);}
+    if(!cached||cached.key!==key||cached.resource!==resource){cached?.dispose?.();const viewport=el('div','doc-prototype-viewport');cached={key,resource,viewport,...(node?host.mountPrototype(node,viewport,block,{resizeFrame:host.readonly?undefined:resizeFrame}):{})};cache.set(id,cached);}
     cached.updateBlock?.(block);cached.refresh?.();return cached.viewport;
   }
   function list(owner,containerId){const box=el('div','doc-block-list');box.dataset.docContainer=containerId;for(const block of owner.blocks)box.append(renderBlock(block));return box;}

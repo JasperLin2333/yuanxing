@@ -1,17 +1,32 @@
+import {encodeOfflineArtifact,decodeExportArtifact} from './artifact-codec.mjs';
 // 编辑端、离线分享端与校验共用的数据操作。
 import {solveConnections,canvasCardSize,nodeCardSize,nodeCardType,connectionJetty,routingFeishuOrthogonal,simplifyOrthogonalPoints,adaptManualPolylineOnNodeMove,routingNearestAlignment,routingSplitSegment} from './routing.mjs';
 import {validateDocument,pruneDocument,documentAssetPaths,walkDocument} from './document.mjs';
 import {isDeletedNode,upgradeNodeState,migrateNodeState} from './node-state.mjs';
 export {isDeletedNode,migrateNodeState} from './node-state.mjs';
 export const clone = value => JSON.parse(JSON.stringify(value));
-export function offlineExportHTML(html,view){
+export function offlineExportHTML(html,view,{legacy}={}){
   if(!['review','document','prototype'].includes(view))throw new Error('导出视图不正确');
-  let found=false;
-  const output=html.replace(/(<script\b(?:[^>"']|"[^"]*"|'[^']*')*>\s*globalThis\.YUANXING_BOOT\s*=\s*)([\s\S]*?)(;\s*<\/script\s*>)/i,(match,start,json,end)=>{
+  let found=false,convert=false;
+  let output=html.replace(/(<script\b(?:[^>"']|"[^"]*"|'[^']*')*>\s*globalThis\.YUANXING_BOOT\s*=\s*)([\s\S]*?)(;\s*<\/script\s*>)/i,(match,start,json,end)=>{
     found=true;const boot=JSON.parse(json);if(!boot.readonly)throw new Error('不是离线分享文件');boot.view=view;boot.flow=null;
+    if(legacy!==undefined&&!!boot.legacy!==legacy){
+      convert=true;
+      if(legacy)boot.legacy=true;else delete boot.legacy;
+    }
     return start+JSON.stringify(boot).replace(/</g,'\\u003c').replace(/\u2028/g,'\\u2028').replace(/\u2029/g,'\\u2029')+end;
   });
   if(!found)throw new Error('离线分享数据缺失');
+  if(convert){
+    const tag=/(<script\b(?=[^>]*\bid=["']yuanxing-artifact["'])(?:[^>"']|"[^"]*"|'[^']*')*>)([\s\S]*?)(<\/script\s*>)/i;
+    if(!tag.test(output))throw new Error('离线数据块缺失');
+    output=output.replace(tag,(_,start,json,end)=>{
+      const encoded=JSON.parse(json);
+      if(legacy&&encoded.encoding!=='gzip-base64-assets-v1')return start+json+end;
+      const packed=encodeOfflineArtifact(decodeExportArtifact(encoded),{legacy});
+      return start+JSON.stringify(packed).replace(/</g,'\\u003c')+end;
+    });
+  }
   // 线上发布平台可能在文档头插入自身脚本；离线文件不应依赖该脚本。
   return output.replace(/<script\b((?:[^>"']|"[^"]*"|'[^']*')*)>\s*<\/script\s*>/gi,(tag,attrs)=>
     /(?:^|\s)data-page-node-id\s*=\s*(["'])[^"']*\1/i.test(attrs)&&/(?:^|\s)src\s*=\s*(["'])\/page\/page_comm\/inject\.js\1/i.test(attrs)?'':tag);
@@ -379,9 +394,11 @@ export function moveCanvasNodes(model,moduleId,positions){
     }
   }
   // 整组平移时，组内手动折点和文字一起平移；单独移动一端时，尽量保持中间已调折点不变，只衔接端点邻段。
+  if(!deltas.size)return [];
   const movedById=new Map(moduleNodes(model,moduleId).map(n=>[n.id,n]));
+  const owners=new Map(model.edges.map(edge=>[edge.id,edge]));
   for(const edge of overviewEdges(model)){
-    const a=deltas.get(edge.from),b=deltas.get(edge.to),owner=model.edges.find(e=>e.id===edge.id);
+    const a=deltas.get(edge.from),b=deltas.get(edge.to),owner=owners.get(edge.id);
     if(!owner||!a&&!b)continue;
     if(a&&b&&a[0]===b[0]&&a[1]===b[1]){
       if(Array.isArray(owner.waypoints))owner.waypoints=owner.waypoints.map(([x,y])=>[x+a[0],y+a[1]]);
@@ -432,10 +449,12 @@ export function canvasClipboardAssets(clipboard,bundle){
   for(const path of descriptionImagePaths(clipboard))if(bundle.images?.[path])images[path]=bundle.images[path];
   return {resources,fragments,images};
 }
-export function canvasPreviewSignature(n,bundle){
+export function canvasPreviewContent(n,bundle){
   const resource=n.kind==='image'?bundle.images?.[n.path]||bundle.resources?.[n.id]:bundle.resources?.[n.id];
-  const content=n.kind==='note'?markdown(n.description,bundle.images||{}):n.kind==='html'?expandHTML(resource||'<p>页面资源不存在</p>',bundle.fragments||{}):resource||'';
-  return JSON.stringify([n.kind,n.width,n.height,canvasNodeWidth(n),canvasNodeHeight(n),content]);
+  return n.kind==='note'?markdown(n.description,bundle.images||{}):n.kind==='html'?expandHTML(resource||'<p>页面资源不存在</p>',bundle.fragments||{}):resource||'';
+}
+export function canvasPreviewSignature(n,bundle){
+  return JSON.stringify([n.kind,n.width,n.height,canvasNodeWidth(n),canvasNodeHeight(n),canvasPreviewContent(n,bundle)]);
 }
 export function cutCanvasSelection(model,moduleId,ids,{recycle=false}={}){
   const clipboard=copyCanvasSelection(model,moduleId,ids,{recycle});if(!clipboard.nodes.length)return clipboard;
@@ -521,7 +540,9 @@ export function orderedModuleNodes(model,moduleId){
   return model.nodes.filter(n=>n.module===moduleId&&!isDeletedNode(model,n)&&n.overview!==false&&!isBranch(n)).sort((a,b)=>(rank.get(a.section)??sections.length)-(rank.get(b.section)??sections.length)||a.y-b.y||a.x-b.x);
 }
 export function canvasSections(model,moduleId){
-  const nodes=orderedModuleNodes(model,moduleId),sections=model.modules.find(m=>m.id===moduleId)?.sections||[];
+  const sections=model.modules.find(m=>m.id===moduleId)?.sections;
+  if(!sections?.length)return [];
+  const nodes=orderedModuleNodes(model,moduleId);
   if(!nodes.length)return [];
   const left=Math.min(...nodes.map(n=>n.x))-24,right=Math.max(...nodes.map(n=>n.x+canvasNodeWidth(n)))+24;
   return sections.map(section=>{const members=nodes.filter(n=>n.section===section.id);if(!members.length)return null;const top=Math.min(...members.map(n=>n.y))-58,bottom=Math.max(...members.map(n=>n.y+canvasNodeHeight(n)))+24;return {...section,x:left,y:top,width:right-left,height:bottom-top};}).filter(Boolean);
@@ -608,7 +629,7 @@ export function placeConnectionLabels(lines,nodes,measure=text=>Array.from(text)
       result.set(line.edge.id,{box,rows,anchor,t,leader:null,manual:true});continue;
     }
     let best=null;
-    for(const maxWidth of [220,140,88]){
+    widths: for(const maxWidth of [220,140,88]){
       const rows=wrap(line.text,maxWidth),width=Math.max(...rows.map(measure))+16,height=rows.length*18+8;
       for(const t of candidatesT){
         const hit=connectionPathPointAt(samples,t);if(!hit)continue;
@@ -616,6 +637,7 @@ export function placeConnectionLabels(lines,nodes,measure=text=>Array.from(text)
         if(occupied.some(other=>overlaps(box,other)))continue;
         const score=Math.abs(t-.5)*80+rows.length*14+(maxWidth===220?0:maxWidth===140?12:28);
         if(!best||score<best.score)best={box,rows,anchor,t,score};
+        if(score===14)break widths; // 单行居中已经取得最低分。
       }
     }
     if(!best){

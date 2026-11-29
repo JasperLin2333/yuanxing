@@ -110,3 +110,14 @@ test('工作区登记失败时保留项目和原配置，修正配置后可独�
   assert.equal(workspace.projects.length,1);
   assert.equal(workspace.defaultProject,workspace.projects[0].id);
 });
+
+test('一个复杂缩略图用完本帧时间后，下一张等到下一帧，离屏任务仍可撤销',()=>{
+  let time=0,callback;
+  const mounted=[];
+  const queue=createPreviewQueue({now:()=>time,request:fn=>{callback=fn;return 1;},cancel(){},budget:8});
+  for(const id of ['a','b','c'])queue.add(id,()=>{mounted.push(id);time+=12;});
+  callback();
+  assert.deepEqual(mounted,['a']);
+  queue.remove('b');callback();
+  assert.deepEqual(mounted,['a','c']);
+});

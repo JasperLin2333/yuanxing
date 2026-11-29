@@ -1,21 +1,19 @@
-import {gzipSync} from 'node:zlib';
+import {gzip,gzipSync} from 'node:zlib';
+import {promisify} from 'node:util';
+import {artifactEncodingCandidates,smallestArtifactEncoding} from './artifact-codec.mjs';
+export {decodeExportArtifact} from './artifact-codec.mjs';
 
-// 小数据保持直接可读；大数据默认无损压缩，只在实际减小时采用。
-export function packExportArtifact(artifact){
-  const text=JSON.stringify(artifact),bytes=Buffer.byteLength(text);
-  if(bytes<65536)return artifact;
-  const packed={encoding:'gzip-base64',data:gzipSync(text,{level:9}).toString('base64')};
-  return Buffer.byteLength(JSON.stringify(packed))<bytes?packed:artifact;
+const compress=promisify(gzip),toBase64=buffer=>buffer.toString('base64');
+export function packExportArtifact(artifact,options){
+  const candidates=artifactEncodingCandidates(artifact,options);
+  const compressed=candidates.map(({bytes})=>gzipSync(bytes,{level:9}));
+  return smallestArtifactEncoding(artifact,candidates,compressed,toBase64);
 }
 
-// 自包含读取器：浏览器使用内嵌解压器，Node 可传入 node:zlib 的 gunzipSync。
-export function decodeExportArtifact(artifact,gunzip=globalThis.fflate?.gunzipSync){
-  if(!artifact?.encoding)return artifact;
-  if(artifact.encoding!=='gzip-base64'||typeof artifact.data!=='string')throw new Error('离线数据编码不支持');
-  if(typeof gunzip!=='function')throw new Error('离线解压器缺失');
-  const binary=atob(artifact.data),bytes=new Uint8Array(binary.length);
-  for(let i=0;i<binary.length;i++)bytes[i]=binary.charCodeAt(i);
-  return JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(gunzip(bytes)));
+export async function packExportArtifactAsync(artifact,options){
+  const candidates=artifactEncodingCandidates(artifact,options);
+  const compressed=await Promise.all(candidates.map(({bytes})=>compress(bytes,{level:9})));
+  return smallestArtifactEncoding(artifact,candidates,compressed,toBase64);
 }
 
 // 展示数据引用同一份研发数据中的字符串，解压后还原 manifest/files。

@@ -149,6 +149,11 @@ function routingObstacleGrid(start,end,obstacles,fromVector,toVector){
 // 飞书风格 O(1) 双节点正交布线 + 多障碍平滑避让，永不因被遮挡返回失败。
 export function routingFeishuOrthogonal(start,end,fromSide,toSide,fromBounds=null,toBounds=null,otherObstacles=[],flexible=false){
   const a=routingVectors[fromSide]||[1,0],b=routingVectors[toSide]||[-1,0],P=36;
+  // 两端正对且中间无障碍时，直达路径已经是最短的合法折线。
+  if((start[0]===end[0]||start[1]===end[1])&&validConnectionShape([start,end],fromSide,toSide)
+    &&![fromBounds,toBounds,...otherObstacles].some(box=>box&&routingHits(start,end,box))){
+    return routingResult([start,end],'feishu');
+  }
   const xGapMid=fromBounds&&toBounds?(fromBounds.x+fromBounds.w<toBounds.x?(fromBounds.x+fromBounds.w+toBounds.x)/2:toBounds.x+toBounds.w<fromBounds.x?(toBounds.x+toBounds.w+fromBounds.x)/2:null):null;
   const yGapMid=fromBounds&&toBounds?(fromBounds.y+fromBounds.h<toBounds.y?(fromBounds.y+fromBounds.h+toBounds.y)/2:toBounds.y+toBounds.h<fromBounds.y?(toBounds.y+toBounds.h+fromBounds.y)/2:null):null;
   const jettyLen=(pt,side,otherPt,otherBox)=>{
@@ -187,13 +192,16 @@ export function routingFeishuOrthogonal(start,end,fromSide,toSide,fromBounds=nul
   for(const candidate of candidates){
     const pts=routingCompact(candidate);
     if(!validConnectionShape(pts,fromSide,toSide))continue;
-    let endHits=0,otherHits=0,len=0;
+    let len=0;
+    for(let i=1;i<pts.length;i++)len+=Math.abs(pts[i][0]-pts[i-1][0])+Math.abs(pts[i][1]-pts[i-1][1]);
+    const baseScore=len+(pts.length-2)*28;
+    if(baseScore>=bestCleanScore)continue;
+    let endHits=0,otherHits=0;
     for(let i=1;i<pts.length;i++){
-      const u=pts[i-1],v=pts[i];len+=Math.abs(v[0]-u[0])+Math.abs(v[1]-u[1]);
+      const u=pts[i-1],v=pts[i];
       for(const r of endObstacles)if(routingHits(u,v,r))endHits++;
       for(const r of otherObstacles)if(routingHits(u,v,r))otherHits++;
     }
-    const baseScore=len+(pts.length-2)*28;
     const anyScore=endHits*1e6+otherHits*1e4+baseScore;
     if(anyScore<bestAnyScore){bestAny={pts,endHits,otherHits};bestAnyScore=anyScore;}
     if(!endHits&&!otherHits&&baseScore<bestCleanScore){bestClean=pts;bestCleanScore=baseScore;}
@@ -334,6 +342,10 @@ function routingAuto(line,vertices,fallbackRoute){
 export function solveConnections(nodes,lines,{scope,manualRoute,fallbackRoute}={}){
   const vertices=nodes.filter(n=>n.presentation!=='branch').map(n=>({id:n.id,x:n.x,y:n.y,w:nodeCardSize(n).width,h:nodeCardSize(n).height}));
   const key=scope||nodes.map(n=>n.id).sort().join('|'),previous=routingSessions.get(key),routes=new Map(),signatures=new Map();
+  const bounds=new Map(vertices.map(v=>[v.id,v]));
+  const sameBounds=(v,other)=>other&&v.x===other.x&&v.y===other.y&&v.w===other.w&&v.h===other.h;
+  const changed=vertices.filter(v=>!sameBounds(v,previous?.bounds.get(v.id)));
+  const vacated=previous?[...previous.bounds.values()].filter(v=>!sameBounds(v,bounds.get(v.id))):[];
   for(const line of lines){
     const signature=routingSignature(line),kind=line.edge.lineType||'polyline';signatures.set(line.edge.id,signature);
     if(kind==='straight'){
@@ -346,11 +358,16 @@ export function solveConnections(nodes,lines,{scope,manualRoute,fallbackRoute}={
       line.route=validConnectionShape(manual.points,line.fromSide,line.toSide)?{...manual,lineType:'polyline',manual:true}:{...routingAuto(line,vertices,fallbackRoute),manual:true,repaired:true};
     }else{
       const cached=previous?.routes.get(line.edge.id);
-      line.route=cached&&previous.signatures.get(line.edge.id)===signature&&routingRouteClear(cached,vertices,line)?cached:routingAuto(line,vertices,fallbackRoute);
+      const reusable=cached&&previous.signatures.get(line.edge.id)===signature&&routingRouteClear(cached,fallbackRoute?vertices:changed,line);
+      // 原来挡住直线的卡片挪走后，自动折线应恢复直连。手调折点走上面的独立分支。
+      const direct=!fallbackRoute&&reusable&&cached.points.length>2&&validConnectionShape([line.start,line.end],line.fromSide,line.toSide)
+        &&vacated.some(v=>routingHits(line.start,line.end,v))&&!vertices.some(v=>routingHits(line.start,line.end,v));
+      if(direct)line.route=routingResult([line.start,line.end],'feishu');
+      else line.route=reusable?cached:routingAuto(line,vertices,fallbackRoute);
     }
     routes.set(line.edge.id,line.route);
   }
-  routingSessions.set(key,{routes,signatures});
+  routingSessions.set(key,{routes,signatures,bounds});
   if(routingSessions.size>32)routingSessions.delete(routingSessions.keys().next().value);
   return lines;
 }

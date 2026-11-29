@@ -115,6 +115,7 @@ test('连线绘制同帧合并，相同几何不重建，隐藏连线时不计�
   vm.runInContext(sections+draw,vm.createContext(state));const flush=()=>{const jobs=queued;queued=[];jobs.forEach(fn=>fn());};
   state.drawLines();state.drawLines();state.drawLines();assert.equal(queued.length,1);flush();assert.equal(writes,1);assert.equal(routes,1);assert.equal(sectionWrites,1);
   state.drawLines();flush();assert.equal(writes,1);assert.equal(routes,1);assert.equal(sectionWrites,1);
+  state.selected={type:'node',id:state.model.nodes[0].id};state.drawLines();flush();assert.equal(routes,1);
   state.model.nodes[0].x++;state.drawLines();flush();assert.equal(writes,1);assert.equal(routes,2);
   state.linesHidden=true;state.model.nodes[0].x++;state.drawLines();flush();assert.equal(writes,1);assert.equal(routes,2);
   state.linesHidden=false;state.drawLines();flush();assert.equal(writes,1);assert.equal(routes,3);

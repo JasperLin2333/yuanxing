@@ -6,9 +6,9 @@ import {exportDocumentMarkdown} from '../runtime/document.mjs';
 const app=await readFile(new URL('../runtime/app.mjs',import.meta.url),'utf8');
 const documentSource=await readFile(new URL('../runtime/document.mjs',import.meta.url),'utf8');
 
-test('导出菜单仅提供导出工作台与导出需求文档(.md)，并等待文字保存',async()=>{
+test('工作台导出、旧版兼容导出及 Markdown 导出均等待文字保存',async()=>{
   const index=await readFile(new URL('../runtime/index.html',import.meta.url),'utf8'),menu=index.match(/<div id="export-options"[\s\S]*?<\/div>/)[0];
-  assert.deepEqual([...menu.matchAll(/data-action="([^"]+)"/g)].map(match=>match[1]),['export-all','export-document']);
+  assert.deepEqual([...menu.matchAll(/data-action="([^"]+)"/g)].map(match=>match[1]),['export-all','export-legacy','export-document']);
   const calls=[],elements=new Map(),get=id=>{if(!elements.has(id))elements.set(id,{firstChild:{textContent:''},hidden:true});return elements.get(id);};
   const model={title:'项目',modules:[{id:'main',title:'主流程'}],nodes:[{id:'p1',module:'main',title:'列表',kind:'html'}],edges:[],document:{version:1,title:'项目需求文档',blocks:[{id:'b1',type:'text',format:'heading1',text:'1. 概述'},{id:'b2',type:'source',path:'需求/prd.md',section:'2. 详情'},{id:'b3',type:'prototype',node:'p1'},{id:'b4',type:'table',rows:[{id:'r1',cells:[{id:'c1',blocks:[{id:'t1',type:'text',text:'字段'}]},{id:'c2',blocks:[{id:'t2',type:'text',text:'说明'}]}]},{id:'r2',cells:[{id:'c3',blocks:[{id:'t3',type:'text',text:'名称'}]},{id:'c4',blocks:[{id:'t4',type:'text',text:'必填'}]}]}]}]}};
   const bundle={documentSources:{[JSON.stringify(['需求/prd.md','2. 详情',false])]:'## 2. 详情\n\n<span style="color:#d92d20">重点要求</span>\n\n![图1](assets/source-1.png)'},documentImagePaths:{[JSON.stringify(['需求/prd.md','2. 详情',false])]:{'assets/source-1.png':'../artifact/assets/demo.png'}}};
@@ -20,6 +20,9 @@ test('导出菜单仅提供导出工作台与导出需求文档(.md)，并等待
   assert.equal(calls[2].module,null);assert.equal(calls[2].view,'review');
   assert.deepEqual(calls[3],['download','<html>工作台</html>','项目-完整评审台.html','text/html']);
 
+  calls.length=0;
+  await context.exportFile('review',true);
+  assert.equal(calls[2].legacy,true);assert.equal(calls[3][2],'项目-完整评审台-兼容版.html');
   calls.length=0;
   await context.exportFile('document');
   assert.deepEqual(calls.slice(0,2),['文字保存','编排保存']);

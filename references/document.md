@@ -92,16 +92,20 @@ node "<Skill目录>/scripts/yuanxing.mjs" export --root "<项目目录>" --view 
 </script>
 ```
 
-压缩时同一数据块保存 `{"encoding":"gzip-base64","data":"..."}`。读取方先 Base64 解码并 gunzip，再解析 UTF-8 JSON，得到相同的完整字段。Node 示例（`text` 为该数据块正文）：
+压缩数据的 `data` 字段为 gzip 字节的 Base64 编码。解压为 UTF-8 JSON 后按 `encoding` 读取。
+
+- `gzip-base64` 直接得到完整的 `manifest/files/yuanxing`。
+- `gzip-base64-assets-v1` 得到 `{body, assets}`。在 `body.files` 和 `body.yuanxing.images` 中，字符串是原文。数组由原文片段和图片序号组成，整数 `i` 对应 `assets[i]`。按顺序拼接后即可读取完整的 `body`。每个图片条目都是含 MIME 类型的原始 Data URL。
+
+Node 可直接复用元形的读取函数。`text` 为数据块正文，导入路径按本机 Skill 所在位置调整。
 
 ```js
 import {gunzipSync} from 'node:zlib';
-let artifact=JSON.parse(text);
-if(artifact.encoding==='gzip-base64')artifact=JSON.parse(gunzipSync(Buffer.from(artifact.data,'base64')).toString('utf8'));
-const {manifest,files,yuanxing}=artifact;
+import {decodeExportArtifact} from './runtime/artifact-codec.mjs';
+const {manifest,files,yuanxing}=decodeExportArtifact(JSON.parse(text),gunzipSync);
 ```
 
-既有只做一次 `JSON.parse` 的读取方须增加上述解码；仍可静态提取，不运行 HTML。Skill 内也可使用 `runtime/export-data.mjs` 的 `decodeExportArtifact(artifact, gunzipSync)`。原生播放器在启动前自动解压并还原，图片、页面、规则及交互数据不变。
+日常分享默认选用体积更小的编码。接收方脚本只支持原始 JSON 与 `gzip-base64` 时，使用「导出工作台（兼容旧版研发脚本）」或 CLI 导出的 `--legacy-data` 选项。接收者也能在新版离线工作台的导出菜单切换格式。
 
 - `manifest.requirements[]` 包含 `id/title/states/transitions/logic`；每组恰好一个初始状态。状态的 `html` 指向 `files` 中的相对路径。
 - `files` 保存已内嵌资源的状态 HTML，常规跳转绑定实际元素的 `data-transition-id`，说明绑定 `data-logic-id`，组件原有身份标记保留。

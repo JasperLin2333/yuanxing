@@ -17,9 +17,18 @@ export function flowEntries(model) {
 }
 
 // 缩略预览分帧挂载，取消离屏任务，不让回收站同时创建大量 iframe。
-export function createPreviewQueue({request,cancel,batch=3}){
+export function createPreviewQueue({request,cancel,batch=3,now=()=>performance.now(),budget=8}){
   const jobs=new Map();let frame=null;
-  const tick=()=>{frame=null;for(const key of [...jobs.keys()].slice(0,batch)){const run=jobs.get(key);jobs.delete(key);run();}if(jobs.size)frame=request(tick);};
+  const tick=()=>{
+    frame=null;
+    const start=now(),limit=Math.min(batch,jobs.size);
+    for(let i=0;i<limit&&jobs.size;i++){
+      const [key,run]=jobs.entries().next().value;
+      jobs.delete(key);run();
+      if(now()-start>=budget)break;
+    }
+    if(jobs.size&&frame===null)frame=request(tick);
+  };
   return {add(key,run){jobs.set(key,run);if(frame===null)frame=request(tick);},remove(key){jobs.delete(key);},clear(){jobs.clear();if(frame!==null)cancel(frame);frame=null;}};
 }
 

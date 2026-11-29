@@ -42,7 +42,10 @@ test('共享片段只能引用完整范围，缺失的来源、版本及越界�
 
 test('大数据默认压缩且原图、事件、正文及 Unicode 可静态无损还原，小数据与无收益数据不膨胀',()=>{
   const expected=createCompatibilityBundle(fixture()),before=JSON.stringify(expected),packed=packExportArtifact(expected);
-  assert.equal(packed.encoding,'gzip-base64');assert(Buffer.byteLength(JSON.stringify(packed))<Buffer.byteLength(before));
+  assert.equal(packed.encoding,'gzip-base64-assets-v1');
+  const legacy=packExportArtifact(expected,{legacy:true});
+  assert.equal(legacy.encoding,'gzip-base64');assert.deepEqual(JSON.parse(gunzipSync(Buffer.from(legacy.data,'base64'))),expected);
+  assert(packed.data.length<legacy.data.length*.65);assert(Buffer.byteLength(JSON.stringify(packed))<Buffer.byteLength(before));
   assert.deepEqual(decodeExportArtifact(JSON.parse(JSON.stringify(packed)),gunzipSync),expected);assert.equal(JSON.stringify(expected),before);
   const small={files:{'one.html':'<main>原文 </script> 😀 &quot;</main>'}};assert.equal(packExportArtifact(small),small);assert.equal(decodeExportArtifact(small),small);
   const random={data:randomBytes(72000).toString('base64')};assert.equal(packExportArtifact(random),random);
@@ -56,7 +59,7 @@ test('三个视图真实执行内嵌解压器和启动还原，无网络及原�
   for(const view of ['review','prototype','document']){
     const html=await standalone(bundle,{view});
     const artifactText=html.match(/<script id="yuanxing-artifact" type="application\/json">([\s\S]*?)<\/script>/)[1];
-    const artifact=JSON.parse(artifactText);assert.equal(artifact.encoding,'gzip-base64');assert.deepEqual(decodeExportArtifact(artifact,gunzipSync),expected);
+    const artifact=JSON.parse(artifactText);assert.equal(artifact.encoding,'gzip-base64-assets-v1');assert.deepEqual(decodeExportArtifact(artifact,gunzipSync),expected);
     const bootScript=html.match(/<script>(globalThis\.YUANXING_BOOT=[\s\S]*?);<\/script>/)[1];
     const moduleScript=html.match(/<script type="module">([\s\S]*?)<\/script>/)[1];
     const end="JSON.parse(document.getElementById('yuanxing-artifact').textContent)));";
@@ -102,4 +105,27 @@ test('线上发布给脚本添加属性后仍能再次导出，且不携带发�
     assert.doesNotMatch(output,/src="\/page\/page_comm\/inject\.js"/);
     assert.equal(JSON.parse(offlineExportHTML(output,'review').match(/globalThis\.YUANXING_BOOT=([\s\S]*?);\s*<\/script>/)[1]).view,'review');
   }
+});
+
+test('分享接收者可离线转成旧研发格式，再转回小文件，页面与静态字段无损往返',async()=>{
+  const bundle=fixture(),expected=createCompatibilityBundle(bundle);
+  const source=await standalone(bundle),module=source.match(/<script type="module">([\s\S]*?)<\/script>/)[1];
+  const vendor=source.match(/<script>([\s\S]*?)<\/script>/)[1];
+  const tag=html=>JSON.parse(html.match(/<script id="yuanxing-artifact" type="application\/json">([\s\S]*?)<\/script>/)[1]);
+  const context=vm.createContext({atob,btoa,TextEncoder,TextDecoder,source,document:{},URL,performance,setTimeout,clearTimeout});
+  vm.runInContext('globalThis.window=globalThis;globalThis.self=globalThis;',context);
+  vm.runInContext(vendor,context);
+  vm.runInContext(source.match(/<script>(globalThis\.YUANXING_BOOT=[\s\S]*?);<\/script>/)[1],context);
+  context.document.getElementById=()=>({textContent:JSON.stringify(tag(source))});
+  const shared=module.slice(0,module.indexOf('const $=s=>document.querySelector(s)')).replace(/^export /gm,'');
+  vm.runInContext(shared,context);
+  const legacy=vm.runInContext("offlineExportHTML(source,'review',{legacy:true})",context);
+  const packed=tag(legacy);
+  assert.equal(packed.encoding,'gzip-base64');
+  assert.deepEqual(JSON.parse(gunzipSync(Buffer.from(packed.data,'base64'))),expected);
+  context.source=legacy;
+  const compact=vm.runInContext("offlineExportHTML(source,'prototype',{legacy:false})",context);
+  assert.equal(tag(compact).encoding,'gzip-base64-assets-v1');
+  assert.deepEqual(decodeExportArtifact(tag(compact),gunzipSync),expected);
+  assert(Buffer.byteLength(compact)<Buffer.byteLength(legacy));
 });

@@ -172,7 +172,7 @@ test('画布连线不再显示「＋」分叉控件，改由卡片直接拖出�
 test('拖动连线文字只沿连线轨迹滑动，不脱离到空白画布',()=>{
   const model=fixture();model.edges[0].labelPosition=[520,400];
   const listeners=new Map();
-  const state={model,readonly:false,spacePressed:false,selected:null,dirty:false,camera:{scale:1},activeCanvasGesture:null,history:new History(),clone,overviewEdges,activeCanvasNodes:()=>state.model.nodes,routeConnections,connectionPathSamples,connectionPathProject,connectionKey:e=>[e.from,e.to,e.condition||e.label,e.fromSide,e.toSide].join('\0'),canvasPoint:e=>[e.clientX,e.clientY],drawLines(){},drawAlignmentGuides(){},renderInspector(){},updateHistoryButtons(){},scheduleSave(){},document:{addEventListener(name,fn){listeners.set(name,fn);},removeEventListener(name,fn){if(listeners.get(name)===fn)listeners.delete(name);}}};
+  const state={model,requestAnimationFrame:()=>1,cancelAnimationFrame(){},draggingLabelEdge:null,readonly:false,spacePressed:false,selected:null,dirty:false,camera:{scale:1},activeCanvasGesture:null,history:new History(),clone,overviewEdges,activeCanvasNodes:()=>state.model.nodes,routeConnections,connectionPathSamples,connectionPathProject,connectionKey:e=>[e.from,e.to,e.condition||e.label,e.fromSide,e.toSide].join('\0'),canvasPoint:e=>[e.clientX,e.clientY],drawLines(){},drawAlignmentGuides(){},renderInspector(){},updateHistoryButtons(){},scheduleSave(){},document:{addEventListener(name,fn){listeners.set(name,fn);},removeEventListener(name,fn){if(listeners.get(name)===fn)listeners.delete(name);}}};
   vm.runInContext(source.slice(source.indexOf('function edgeGeometryGesture('),source.indexOf('function dragEdgeSegment(')),vm.createContext(state));
   state.dragEdgeLabel({button:0,clientX:700,clientY:145,preventDefault(){},stopPropagation(){}},'ab');
   listeners.get('pointermove')({clientX:550,clientY:500});
@@ -272,4 +272,31 @@ test('精简右侧连线说明，移除绑定点击区域/左下角删线/整理
   assert.ok(Math.abs(nextLeft+nextWidth/2-230)<=1);
   ed.onkeydown({key:'Escape',stopPropagation(){},preventDefault(){}});
   assert.equal(classes.has('editing'),false);
+});
+
+test('同帧的卡片拖动合并，分叉跟随，最后一个指针位置在松手时同步提交',()=>{
+  const model=fixture(),start=model.nodes[0],branch={...page('fork',500,500),presentation:'branch',width:16,height:16};
+  model.nodes.push(branch);model.edges.push({id:'trunk',from:'a',to:'fork'});
+  const cards=new Map(model.nodes.map(node=>[node.id,{dataset:{id:node.id},style:{},setPointerCapture(){},hasPointerCapture:()=>false}]));
+  const listeners=new Map(),frames=new Map();
+  let writes=0,serial=0,saves=0;
+  const state={model,readonly:false,camera:{scale:1},activeCanvasGesture:null,activeCanvasNodes:()=>model.nodes,selectedNodeIds:()=>['a'],history:new History(),
+    snapNodeGroup:(nodes,ids,[x,y])=>({positions:[{id:'a',x,y}],guides:[]}),
+    moveActiveNodes:(model,positions)=>{writes++;return moveCanvasNodes(model,'flow',positions);},
+    requestAnimationFrame:fn=>{frames.set(++serial,fn);return serial;},cancelAnimationFrame:id=>frames.delete(id),
+    document:{querySelectorAll:()=>cards.values(),addEventListener:(key,fn)=>listeners.set(key,fn),removeEventListener:key=>listeners.delete(key)},
+    paintLines(){},drawAlignmentGuides(){},drawLines(){},updateHistoryButtons(){},scheduleSave(){saves++;},nodeOpenAfter:0,dirty:false,performance};
+  vm.runInContext(source.slice(source.indexOf('function dragNode('),source.indexOf('function renderImagePreview(')),vm.createContext(state));
+  const pointer=(type,x,y,id=1)=>({type,button:0,pointerId:id,clientX:x,clientY:y,preventDefault(){},stopPropagation(){}});
+  state.dragNode(pointer('pointerdown',0,0),start,cards.get('a'));
+  const move=listeners.get('pointermove');
+  move(pointer('pointermove',9,9,2));assert.equal(frames.size,0);
+  for(let i=10;i<30;i++)move(pointer('pointermove',i,i));
+  assert.equal(writes,0);assert.equal(frames.size,1);
+  const [[id,fn]]=[...frames];frames.delete(id);fn();
+  assert.equal(writes,1);assert.equal(start.x,29);assert.equal(cards.get('fork').style.left,'529px');
+  move(pointer('pointermove',35,35));
+  listeners.get('pointerup')(pointer('pointerup',41,43));
+  assert.equal(start.x,41);assert.equal(start.y,43);assert.equal(frames.size,0);assert.equal(writes,2);assert.equal(saves,1);
+  assert.equal(cards.get('fork').style.top,'543px');assert.equal(state.history.past.length,1);
 });

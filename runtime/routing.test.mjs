@@ -22,6 +22,20 @@ test('移动一组页面只更新受影响路径，新障碍挡路时重新避�
   nodes.push(page('obstacle',600,140,640,320));const blocked=routeConnections(nodes,edges,{scope:'incremental'});assert.deepEqual(blocked[1].route,stable);clearNodes(blocked,nodes);
 });
 
+test('障碍移开或删除后恢复自动直连，同端点的手调绕行保留',()=>{
+  for(const remove of [false,true]){
+    clearRoutingSessions();
+    const nodes=[page('a',0,0),page('b',1600,0),page('block',700,0)];
+    const auto={id:'auto',from:'a',to:'b',fromSide:'right',toSide:'left'};
+    const manual={...auto,id:'manual',waypoints:[[500,145],[500,370],[1500,370],[1500,145]]};
+    const run=()=>routeConnections(nodes,[auto,manual],{scope:'obstacle'});
+    const [before,fixed]=run();assert(before.route.points.length>2);clearNodes([before],nodes);
+    if(remove)nodes.pop();else nodes[2].y=600;
+    const [after,stillFixed]=run();assert.equal(after.route.points.length,2);
+    assert.deepEqual(stillFixed.route.points,fixed.route.points);
+  }
+});
+
 test('同侧多条线允许交叉，不换端口，独立计算与批量计算结果相同',()=>{
   clearRoutingSessions();const nodes=[page('home',60,1180,375,812),page('picker',600,1180,375,812),page('filled',1140,1180,375,812)];
   const edges=[['open','home','picker'],['close','picker','home'],['sales','picker','home'],['opportunity','picker','home'],['submit','home','filled']].map(([id,from,to])=>({id,from,to}));

@@ -6,8 +6,8 @@ import {createHash,randomBytes,randomUUID} from 'node:crypto';
 import {execFile} from 'node:child_process';
 import {inlineHTML} from './resources.mjs';
 import {promisify} from 'node:util';
-import {compatibilityDataTag,createCompatibilityBundle} from './compatibility.mjs';
-import {compactExportBoot,restoreExportBoot,decodeExportArtifact} from './export-data.mjs';
+import {exportArtifactTag,createCompatibilityBundle} from './compatibility.mjs';
+import {compactExportBoot,restoreExportBoot,packExportArtifactAsync} from './export-data.mjs';
 import {offlineCore,offlineLibrary,offlineApp,offlineStyles,offlineIndex,offlinePlayer} from './offline-compile.mjs';
 import {launchIdentity} from './launcher.mjs';
 import {safePath} from './paths.mjs';
@@ -237,7 +237,7 @@ export async function createStore(root,{builder,validator,extension}={}){
   }
   return {root,artifact,load,status,readModel,save,saveDocumentSource,upload,importClipboard,check,extension:projectExtension};
 }
-export async function standalone(bundle,{module,entryModule,view='review',flow,extension}={}){
+export async function standalone(bundle,{module,entryModule,view='review',flow,extension,legacy=false}={}){
   const projectExtension=typeof extension==='string'?await loadProjectExtension(extension):extension;
   if(!['review','prototype','document'].includes(view))throw new Error('导出视图不正确');
   const source=migrateNodeState(bundle.model),recycled=source.nodes.filter(node=>isDeletedNode(source,node)).map(n=>n.id);
@@ -267,10 +267,12 @@ export async function standalone(bundle,{module,entryModule,view='review',flow,e
   const vendors=(await Promise.all(['libavoid.min.js','libavoid-routing.js','fflate.min.js'].map(name=>fs.readFile(path.join(tool,name),'utf8')))).join('\n');
   const licenses=(await Promise.all(['LIBAVOID-LICENSE','DRAWIO-LICENSE','DRAWIO-NOTICE','FFLATE-LICENSE','THIRD-PARTY-README.md'].map(name=>fs.readFile(path.join(tool,name),'utf8')))).join('\n\n');
   const exportBundle={model,resources,fragments,images,documentSources,...(Object.values(documentImagePaths).some(paths=>Object.keys(paths).length)?{documentImagePaths}:{})},compatible=createCompatibilityBundle(exportBundle);
-  const data=JSON.stringify(compactExportBoot({readonly:true,view,flow,bundle:exportBundle},compatible)).replace(/</g,'\\u003c').replace(/\u2028/g,'\\u2028').replace(/\u2029/g,'\\u2029');
-  const restore=`if(globalThis.YUANXING_BOOT.sharedStrings)globalThis.YUANXING_BOOT=(${restoreExportBoot.toString()})(globalThis.YUANXING_BOOT,(${decodeExportArtifact.toString()})(JSON.parse(document.getElementById('yuanxing-artifact').textContent)));`;
+  const data=JSON.stringify(compactExportBoot({readonly:true,view,flow,...(legacy?{legacy:true}:{}),bundle:exportBundle},compatible)).replace(/</g,'\\u003c').replace(/\u2028/g,'\\u2028').replace(/\u2029/g,'\\u2029');
+  const codec=(await fs.readFile(path.join(tool,'artifact-codec.mjs'),'utf8')).replace(/^export /gm,'');
+  const restore=`${codec}\nif(globalThis.YUANXING_BOOT.sharedStrings)globalThis.YUANXING_BOOT=(${restoreExportBoot.toString()})(globalThis.YUANXING_BOOT,decodeExportArtifact(JSON.parse(document.getElementById('yuanxing-artifact').textContent)));`;
   let html=offlineIndex(await fs.readFile(path.join(tool,'index.html'),'utf8'));html=html.replace('<link rel="stylesheet" href="/style.css">',()=>`<style>${css}</style>`).replace('<!-- routing-vendor -->',()=>`<script>${inline(vendors)}</script><script type="text/plain" id="third-party-licenses">${inline(licenses)}</script>`).replace('<script type="module" src="/app.mjs"></script>',()=>`<script>globalThis.YUANXING_BOOT=${data};</script><script type="module">${inline([restore,routing,nodeStateCode,documentCode,core,player,documentPlayer,handoff,library,updatesCode,selectCode,extensionCode,'const esc=escapeHTML;',app].join('\n'))}</script>`);
-  html=html.replace('</head>',()=>compatibilityDataTag(exportBundle,compatible)+'</head>');
+  const packed=await packExportArtifactAsync(compatible,{legacy});
+  html=html.replace('</head>',()=>exportArtifactTag(packed)+'</head>');
   return html;
 }
 async function body(req){const parts=[];let bytes=0;for await(const part of req){const buffer=Buffer.isBuffer(part)?part:Buffer.from(part);bytes+=buffer.length;if(bytes>64*1024*1024)throw new Error('图片或数据过大');parts.push(buffer);}return JSON.parse(Buffer.concat(parts,bytes).toString('utf8')||'{}');}
@@ -289,7 +291,7 @@ export function createHandler(store,token,{basePath="",projectId,projects,launch
     if(req.method==='GET'&&url.pathname==='/'){const runtimeVersion=(await store.status()).runtimeVersion,projectKey=sha(store.root);let html=await fs.readFile(path.join(tool,'index.html'),'utf8');html=html.replace('<script type="module" src="/app.mjs">',`<script>globalThis.YUANXING_BOOT={...${JSON.stringify({token,basePath,projectId,projects,runtimeVersion,projectKey}).replace(/</g,"\\u003c")}};</script><script type="module" src="/app.mjs">`);if(basePath)html=html.replace('href="/style.css"',`href="${basePath}/style.css"`).replace('src="/app.mjs"',`src="${basePath}/app.mjs"`);return send(200,html,'text/html');}
     if(req.method==='GET'&&url.pathname==='/extension.mjs')return send(200,store.extension?await extensionSource(store.extension,store.extension.entry,basePath):await fs.readFile(path.join(tool,'extension.mjs'),'utf8'),'text/javascript');
     if(req.method==='GET'&&url.pathname.startsWith('/project-extension/')){const file=url.pathname.slice('/project-extension/'.length);if(!store.extension?.files.includes(file))return send(404,{error:'扩展资源不存在'});return send(200,await extensionSource(store.extension,file,basePath),'text/javascript');}
-    if(req.method==='GET'&&['/app.mjs','/document.mjs','/document-player.mjs','/handoff.mjs','/select.mjs','/core.mjs','/node-state.mjs','/routing.mjs','/library.mjs','/player.mjs','/updates.mjs','/style.css','/libavoid.min.js','/libavoid-routing.js'].includes(url.pathname))return send(200,await fs.readFile(path.join(tool,url.pathname.slice(1)),'utf8'),url.pathname.endsWith('.css')?'text/css':'text/javascript');
+    if(req.method==='GET'&&['/app.mjs','/artifact-codec.mjs','/document.mjs','/document-player.mjs','/handoff.mjs','/select.mjs','/core.mjs','/node-state.mjs','/routing.mjs','/library.mjs','/player.mjs','/updates.mjs','/style.css','/libavoid.min.js','/libavoid-routing.js'].includes(url.pathname))return send(200,await fs.readFile(path.join(tool,url.pathname.slice(1)),'utf8'),url.pathname.endsWith('.css')?'text/css':'text/javascript');
     send(404,{error:'入口不存在'});
   }catch(error){const detail=String(error.stderr||'').match(/ValueError:\s*([\s\S]*)/)?.[1]?.trim();send(error.status||400,{error:detail||error.message,...error.details});}
 };}
