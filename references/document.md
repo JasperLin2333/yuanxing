@@ -105,7 +105,7 @@ import {decodeExportArtifact} from './runtime/artifact-codec.mjs';
 const {manifest,files,yuanxing}=decodeExportArtifact(JSON.parse(text),gunzipSync);
 ```
 
-日常分享默认选用体积更小的编码。接收方脚本只支持原始 JSON 与 `gzip-base64` 时，使用「导出工作台（兼容旧版研发脚本）」或 CLI 导出的 `--legacy-data` 选项。接收者也能在新版离线工作台的导出菜单切换格式。
+日常分享默认使用无损编码。可编辑工作台另可选「导出工作台（轻量分享）」，命令行加 `--lightweight`，例如 `dist/workbench-lightweight.html`。两种分享都保留原分辨率、透明度和交互。轻量版仅对支持的静态 PNG 合并相邻色阶，每个 RGB 通道最多变化 8（满值 255），颜色不超过 1024 种的图保留原画质。其他图像格式沿用原文件。接收方脚本只支持原始 JSON 与 `gzip-base64` 时，使用「导出工作台（兼容旧版研发脚本）」或 CLI 导出的 `--legacy-data` 选项。接收者也能在新版离线工作台的导出菜单切换数据格式，画质沿用收到的文件。需要 PNG 的原始文件字节时，从可编辑项目导出兼容版。
 
 - `manifest.requirements[]` 包含 `id/title/states/transitions/logic`；每组恰好一个初始状态。状态的 `html` 指向 `files` 中的相对路径。
 - `files` 保存已内嵌资源的状态 HTML，常规跳转绑定实际元素的 `data-transition-id`，说明绑定 `data-logic-id`，组件原有身份标记保留。

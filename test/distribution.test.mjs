@@ -22,7 +22,7 @@ for(const target of ['generic','skillhub','workbuddy'])test(`${target} 发布包
   for(const args of [['init',project,'--template','iteration'],['check','--root',project],['export','--root',project,'--view','prototype'],['export','--root',project,'--view','document']]){
     const result=spawnSync(process.execPath,[path.join(skill,'scripts/yuanxing.mjs'),...args],{encoding:'utf8'});assert.equal(result.status,0,result.stderr);
   }
-  const html=await fs.readFile(path.join(project,'dist/prototype.html'),'utf8');assert(html.includes('GNU LESSER GENERAL PUBLIC LICENSE'));assert(html.includes('Apache License'));assert(!html.includes('<script type="module" src="/app.mjs"'));
+  const html=await fs.readFile(path.join(project,'dist/prototype.html'),'utf8');assert(html.includes('Copyright (c) 2023 Arjun Barrett'));assert(!html.includes('<script type="module" src="/app.mjs"'));
   const documentHtml=await fs.readFile(path.join(project,'dist/document.html'),'utf8');assert(documentHtml.includes('"view":"document"'));const data=decodeExportArtifact(JSON.parse(documentHtml.match(/<script id="yuanxing-artifact" type="application\/json">([\s\S]*?)<\/script>/)[1]),gunzipSync);
   const referenced=data.yuanxing.document.blocks.filter(block=>block.type==='source');assert(referenced.length>0);assert.deepEqual(Object.keys(data.yuanxing.documentSources).sort(),[...new Set(referenced.map(documentSourceKey))].sort());for(const block of referenced){assert((await fs.stat(path.join(project,block.path))).isFile());assert(data.yuanxing.documentSources[documentSourceKey(block)].trim());}
 });

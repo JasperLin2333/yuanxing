@@ -919,7 +919,7 @@ function zoom(factor,event){
 }
 
 function download(content,name,type){const url=URL.createObjectURL(new Blob([content],{type})),a=document.createElement('a');a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}
-async function exportFile(view='review',legacy=false){
+async function exportFile(view='review',legacy=false,lightweight=false){
   if(exporting||conflict||readonly&&!originalReadonly)return;
   exporting=true;closeMenus();const trigger=$('#export-trigger');trigger.disabled=true;trigger.firstChild.textContent='导出中… ';
   try{
@@ -935,10 +935,10 @@ async function exportFile(view='review',legacy=false){
     let html;
     if(originalReadonly)html=offlineExportHTML(offlineSource,view,{legacy});
     else{
-      const r=await fetch(apiBase+'/api/export',{method:'POST',headers:{'Content-Type':'application/json','Authorization':`Bearer ${token}`},body:JSON.stringify({module:null,entryModule:moduleId,view,legacy})});
+      const r=await fetch(apiBase+'/api/export',{method:'POST',headers:{'Content-Type':'application/json','Authorization':`Bearer ${token}`},body:JSON.stringify({module:null,entryModule:moduleId,view,legacy,lightweight})});
       if(!r.ok){notice((await r.json()).error);return;}html=await r.text();
     }
-    download(html,`${model.title}-完整评审台${legacy?'-兼容版':''}.html`,'text/html');
+    download(html,`${model.title}-完整评审台${legacy?'-兼容版':lightweight?'-轻量版':''}.html`,'text/html');
   }finally{exporting=false;trigger.disabled=false;trigger.firstChild.textContent='导出 ';}
 }
 const imageTypes=['image/png','image/jpeg','image/webp'];
@@ -1050,6 +1050,7 @@ async function action(name){
     case 'image-preview-back':backFromImagePreview();break;
     case 'overview':current=null;selected=null;mode=null;renderAll();$('#canvas-viewport').focus({preventScroll:true});break;
     case 'export-all':await exportFile();break;
+    case 'export-lightweight':await exportFile('review',false,true);break;
     case 'export-legacy':await exportFile('review',true);break;
   }
 }

@@ -88,6 +88,8 @@ export function offlineStyles(source){
   source=apply(source,[["/* 回收站复用模块画布。 */\n",''],["#recycle-empty{position:absolute;top:45%;left:0;right:0;margin:0;color:var(--muted);text-align:center;pointer-events:none}\n",''],[".node-recycled .ref-label{max-width:132px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n",'']]);
   return assertNoEditorCode(source,'style');
 }
-export function offlineIndex(source){return assertNoEditorCode(replaceExact(source,'<p id="recycle-empty" hidden>暂无已删除的内容</p>'), 'index');}
+export function offlineIndex(source){
+  source=replaceExact(source,'<button role="menuitem" data-action="export-lightweight"><span>导出工作台（轻量分享）</span></button>');
+  return assertNoEditorCode(replaceExact(source,'<p id="recycle-empty" hidden>暂无已删除的内容</p>'), 'index');}
 export function offlinePlayer(source){return assertNoEditorCode(replaceExact(source,'// 缩略预览分帧挂载，取消离屏任务，不让回收站同时创建大量 iframe。','// 缩略预览分帧挂载，并取消离屏任务。'),'player');}
 function assertNoEditorCode(source,name){if(/recycl|回收站/i.test(source))throw new Error('离线代码仍包含回收站实现：'+name);return source;}

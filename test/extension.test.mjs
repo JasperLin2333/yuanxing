@@ -30,7 +30,7 @@ test('项目扩展由显式参数载入；通用项目保留原生脚本，声�
 test('配置的项目扩展和依赖可离线内嵌，默认导出不携带专用扩展',async t=>{
   const f=await fixture(t),store=await createStore(f.root,{extension:f.extension}),bundle=await store.load();
   const handler=createHandler(store,'session'),result=await request(handler,'/api/export','POST',{view:'prototype',extension:'/cannot-override-server-config'});assert.equal(result.status,200);
-  const html=result.body;assert(html.includes('本地专用标记'));assert(!html.includes('from "./state.mjs"'));assert(!/<script\b[^>]*\bsrc=/.test(html));assert(!html.includes(f.root));
+  const html=result.body;assert(html.includes('GNU LESSER GENERAL PUBLIC LICENSE'));assert(html.includes('Apache License'));assert(html.includes('Copyright (c) 2023 Arjun Barrett'));assert(html.includes('本地专用标记'));assert(!html.includes('from "./state.mjs"'));assert(!/<script\b[^>]*\bsrc=/.test(html));assert(!html.includes(f.root));
   for(const [,attributes,source] of html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/g))if(attributes.includes('module')){const parsed=spawnSync(process.execPath,['--check','--input-type=module'],{input:source,encoding:'utf8'});assert.equal(parsed.status,0,parsed.stderr);}
   assert(!(await standalone(bundle)).includes('本地专用标记'));
 });

@@ -4,6 +4,7 @@ import {fileURLToPath} from 'node:url';
 import {createServer} from 'node:http';
 import {createHash,randomBytes,randomUUID} from 'node:crypto';
 import {execFile} from 'node:child_process';
+import {optimizeShareImages} from './share-images.mjs';
 import {inlineHTML} from './resources.mjs';
 import {promisify} from 'node:util';
 import {exportArtifactTag,createCompatibilityBundle} from './compatibility.mjs';
@@ -237,7 +238,7 @@ export async function createStore(root,{builder,validator,extension}={}){
   }
   return {root,artifact,load,status,readModel,save,saveDocumentSource,upload,importClipboard,check,extension:projectExtension};
 }
-export async function standalone(bundle,{module,entryModule,view='review',flow,extension,legacy=false}={}){
+export async function standalone(bundle,{module,entryModule,view='review',flow,extension,legacy=false,lightweight=false}={}){
   const projectExtension=typeof extension==='string'?await loadProjectExtension(extension):extension;
   if(!['review','prototype','document'].includes(view))throw new Error('导出视图不正确');
   const source=migrateNodeState(bundle.model),recycled=source.nodes.filter(node=>isDeletedNode(source,node)).map(n=>n.id);
@@ -264,8 +265,13 @@ export async function standalone(bundle,{module,entryModule,view='review',flow,e
   const css=offlineStyles(await fs.readFile(path.join(tool,'style.css'),'utf8')),documentCode=strip(await fs.readFile(path.join(tool,'document.mjs'),'utf8')),documentPlayer=strip(await fs.readFile(path.join(tool,'document-player.mjs'),'utf8')),core=offlineCore(strip(await fs.readFile(path.join(tool,'core.mjs'),'utf8'))),routing=strip(await fs.readFile(path.join(tool,'routing.mjs'),'utf8')),player=offlinePlayer(strip(await fs.readFile(path.join(tool,'player.mjs'),'utf8'))),handoff=strip(await fs.readFile(path.join(tool,'handoff.mjs'),'utf8')),library=offlineLibrary(strip(await fs.readFile(path.join(tool,'library.mjs'),'utf8'))),app=offlineApp(strip(await fs.readFile(path.join(tool,'app.mjs'),'utf8')));
   const updatesCode=strip(await fs.readFile(path.join(tool,'updates.mjs'),'utf8')),selectCode=strip(await fs.readFile(path.join(tool,'select.mjs'),'utf8'));
   const extensionCode=projectExtension?(await Promise.all(projectExtension.files.map(async file=>fs.readFile(await safePath(projectExtension.root,file),'utf8')))).map(strip).join('\n'):strip(await fs.readFile(path.join(tool,'extension.mjs'),'utf8'));
-  const vendors=(await Promise.all(['libavoid.min.js','libavoid-routing.js','fflate.min.js'].map(name=>fs.readFile(path.join(tool,name),'utf8')))).join('\n');
-  const licenses=(await Promise.all(['LIBAVOID-LICENSE','DRAWIO-LICENSE','DRAWIO-NOTICE','FFLATE-LICENSE','THIRD-PARTY-README.md'].map(name=>fs.readFile(path.join(tool,name),'utf8')))).join('\n\n');
+  // 内置画布直接使用 routing.mjs；项目扩展仍可使用旧版全局路由接口。
+  const vendorFiles=projectExtension?['libavoid.min.js','libavoid-routing.js','fflate.min.js']:['fflate.min.js'];
+  const notices=projectExtension?['LIBAVOID-LICENSE','DRAWIO-LICENSE','DRAWIO-NOTICE','FFLATE-LICENSE','THIRD-PARTY-README.md']:['FFLATE-LICENSE'];
+  const vendors=(await Promise.all(vendorFiles.map(name=>fs.readFile(path.join(tool,name),'utf8')))).join('\n');
+  const licenses=(await Promise.all(notices.map(name=>fs.readFile(path.join(tool,name),'utf8')))).join('\n\n');
+  // 旧格式为直接读取资源字节的研发脚本保留项目原图。
+  if(!legacy)await optimizeShareImages([resources,fragments,images],lightweight);
   const exportBundle={model,resources,fragments,images,documentSources,...(Object.values(documentImagePaths).some(paths=>Object.keys(paths).length)?{documentImagePaths}:{})},compatible=createCompatibilityBundle(exportBundle);
   const data=JSON.stringify(compactExportBoot({readonly:true,view,flow,...(legacy?{legacy:true}:{}),bundle:exportBundle},compatible)).replace(/</g,'\\u003c').replace(/\u2028/g,'\\u2028').replace(/\u2029/g,'\\u2029');
   const codec=(await fs.readFile(path.join(tool,'artifact-codec.mjs'),'utf8')).replace(/^export /gm,'');
