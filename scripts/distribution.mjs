@@ -13,7 +13,7 @@ const MARKET_HEADER=`> **在线体验（免安装）**：[完整原型](https://
 | 改老系统一个小功能却要重画全套页面 | **截图 + 局部 HTML 共存**：保留已有界面截图与点击热点，只增量编写新增分支 |
 | 几十个孤立静态页在评审时讲不清流转 | **三视图一体工作台**：流程画布看全局连线、完整原型真 DOM 操作、需求文档同源对照 |
 | 改完原型页面，PRD 文档又和原型脱节 | **双向同源回写**：在工作台内嵌真实可操作原型，就地改字直接写回源 Markdown |
-| 发给同事预览还要先装环境或启本地服务 | **单 HTML 离线交付**：内置轻量运行时与无损压缩，双击浏览器打开，支持离线二次导出 |`;
+| 发给同事预览还要先装环境或启本地服务 | **单 HTML 离线交付**：默认轻量分享，可选原画质，双击浏览器打开，支持离线二次导出 |`;
 async function exists(file){try{await fs.access(file);return true;}catch(error){if(error.code==='ENOENT')return false;throw error;}}
 function references(text){
   for(const [from,to] of [...RENAMED].sort((a,b)=>b[0].length-a[0].length))text=text.replace(new RegExp('(?<![\\w.-])'+from+'(?![\\w.-])','g'),to);

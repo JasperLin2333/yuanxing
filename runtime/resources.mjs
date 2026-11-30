@@ -2,7 +2,11 @@ import {promises as fs} from 'node:fs';
 import path from 'node:path';
 
 const mimeTypes = {'.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp','.gif':'image/gif','.svg':'image/svg+xml','.woff':'font/woff','.woff2':'font/woff2','.ttf':'font/ttf','.ico':'image/x-icon'};
-export async function inlineHTML(html, file, root) {
+export async function readDataURL(file,mime){
+  return `data:${mime};base64,${(await fs.readFile(file)).toString('base64')}`;
+}
+
+export async function inlineHTML(html, file, root, readAsset=readDataURL) {
   const canonicalRoot = await fs.realpath(root);
   async function local(value, from) {
     if (/^(?:data:|#)/i.test(value)) return null;
@@ -15,7 +19,7 @@ export async function inlineHTML(html, file, root) {
     const target = await local(value, from); if (!target) return value;
     const mime = mimeTypes[path.extname(target).toLowerCase()];
     if (!mime) throw new Error(`不支持的资源类型：${value}`);
-    return `data:${mime};base64,${(await fs.readFile(target)).toString('base64')}`;
+    return readAsset(target,mime);
   }
   async function replaceAsync(text, pattern, fn) {
     const matches = [...text.matchAll(pattern)], replacements = await Promise.all(matches.map(fn));

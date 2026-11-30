@@ -71,14 +71,14 @@ test('仅替换展示图片，HTML 脚本、注释、事件和开发数据保留
   await optimizeShareImages([section],true);
   assert.equal(section.direct,smaller);assert.ok(section.html===untouched+show(smaller));
 });
-test('普通、轻量及旧版导出从同一素材生成，原件可由旧版导出取回',async()=>{
+test('默认轻量、原画质及旧版导出从同一素材生成，原件可由旧版导出取回',async()=>{
   const png=sample(),url=prefix+png.toString('base64');
   const bundle={model:{version:1,title:'图片',modules:[{id:'main',title:'首页',entry:'n'}],nodes:[{id:'n',module:'main',kind:'image',path:'assets/p.png',title:'图',x:0,y:0,width,height}],edges:[],annotations:[]},resources:{n:url},fragments:{},images:{}};
-  for(const flags of [{},{lightweight:true},{legacy:true}]){
+  for(const flags of [{},{lightweight:false},{lightweight:true},{legacy:true}]){
     const html=await standalone(bundle,flags);
     const artifact=decodeExportArtifact(JSON.parse(html.match(/<script[^>]*id="yuanxing-artifact"[^>]*>(.*?)<\/script>/s)[1]),gunzipSync);
     const boot=restoreExportBoot(JSON.parse(html.match(/<script>globalThis.YUANXING_BOOT=(.*?);<\/script>/s)[1]),artifact);
-    const output=flags.legacy?png:optimizePng(png,flags);
+    const output=flags.legacy?png:optimizePng(png,{lightweight:flags.lightweight??true});
     assert.ok(boot.bundle.resources.n===prefix+output.toString('base64'));assert.ok(bundle.resources.n===url);
   }
 });

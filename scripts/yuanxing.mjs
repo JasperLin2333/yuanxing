@@ -23,7 +23,7 @@ node scripts/yuanxing.mjs updates list --root <目录> [--json]
 node scripts/yuanxing.mjs locate --root <目录> [--query 关键词或页面标识] [--module 模块标识] [--limit 6] [--json]
 node scripts/yuanxing.mjs check --root <目录>
 node scripts/yuanxing.mjs serve --root <目录> [--port 4318] [--open]
-node scripts/yuanxing.mjs export --root <目录> --view review|prototype|document [--module 标识] [--flow 标识] [--out 文件.html] [--replace] [--lightweight | --legacy-data]
+node scripts/yuanxing.mjs export --root <目录> --view review|prototype|document [--module 标识] [--flow 标识] [--out 文件.html] [--replace] [--lossless | --lightweight | --legacy-data]
 
 --rect 使用 0～1 的相对坐标。只表达画布关系时使用 --diagram。
 HTML 支持本地 CSS、图片和普通 JavaScript；外部服务与工程模块需先适配。
@@ -35,7 +35,7 @@ function options(args){
   const result={_:[]};
   for(let i=0;i<args.length;i++){
     const value=args[i];if(!value.startsWith('--')){result._.push(value);continue;}
-    const key=value.slice(2);if(['open','replace','diagram','json','reuse','no-browser','legacy-data','lightweight'].includes(key))result[key]=true;
+    const key=value.slice(2);if(['open','replace','diagram','json','reuse','no-browser','legacy-data','lightweight','lossless'].includes(key))result[key]=true;
     else{if(!args[i+1]||args[i+1].startsWith('--'))throw new Error(`缺少 --${key} 的值`);result[key]=args[++i];}
   }return result;
 }
@@ -149,12 +149,12 @@ export async function run(args,{sessionToken}={}){
     const bundle=await store.load();
     if(flags.module&&!bundle.model.modules.some(m=>m.id===flags.module))throw new Error('模块不存在');
     if(flags.flow&&!flowEntries(bundle.model).some(flow=>flow.id===flags.flow))throw new Error('体验流程不存在');
-    if(flags.lightweight&&flags['legacy-data'])throw new Error('轻量版与旧版数据请分别导出');
+    if([flags.lossless,flags.lightweight,flags['legacy-data']].filter(Boolean).length>1)throw new Error('请一次选择一种导出格式');
     const basename=view==='review'?'workbench':view;
-    const out=await resolveOutputPath(path.resolve(flags.out||path.join(root,'dist',basename+(flags['legacy-data']?'-legacy':flags.lightweight?'-lightweight':'')+'.html')));
+    const out=await resolveOutputPath(path.resolve(flags.out||path.join(root,'dist',basename+(flags['legacy-data']?'-legacy':flags.lossless?'-lossless':flags.lightweight?'-lightweight':'')+'.html')));
     if(sameOrInside(store.artifact,out)||!out.toLowerCase().endsWith('.html'))throw new Error('导出应为 artifact 目录以外的 HTML 文件');
     if(await exists(out)){const stat=await fs.lstat(out);if(stat.isSymbolicLink()||!stat.isFile()||!flags.replace)throw new Error('输出已存在；确认是生成文件后使用 --replace');}
-    const html=await standalone(bundle,{module:flags.module,entryModule:flags.module,view,flow:flags.flow,legacy:!!flags['legacy-data'],lightweight:!!flags.lightweight,extension:store.extension});
+    const html=await standalone(bundle,{module:flags.module,entryModule:flags.module,view,flow:flags.flow,legacy:!!flags['legacy-data'],lightweight:!flags.lossless,extension:store.extension});
     await fs.mkdir(path.dirname(out),{recursive:true});await fs.writeFile(out,html,{flag:flags.replace?'w':'wx'});
     const bytes=Buffer.byteLength(html);console.log(`已生成 ${out}（${(bytes/1_000_000).toFixed(2)} MB，${bytes} 字节）`);return;
   }

@@ -1,24 +1,31 @@
+export function splitImageReferences(value,indexOf){
+  if(typeof value!=='string'||value.length<4096)return value;
+  const parts=[];
+  let end=0;
+  for(const match of value.matchAll(/data:image\/[\w.+-]+;base64,[a-z0-9+/]+=*/gi)){
+    const image=match[0];
+    if(image.length<4096)continue;
+    const index=indexOf(image);
+    if(match.index>end)parts.push(value.slice(end,match.index));
+    parts.push(index);
+    end=match.index+image.length;
+  }
+  if(!parts.length)return value;
+  if(end<value.length)parts.push(value.slice(end));
+  return parts;
+}
+
 // 压缩前把页面和说明中重复的 Base64 图片提取出来，解码时恢复原始字符串。
 function shareArtifactImages(artifact){
   const assets=[],indices=new Map();
   let reused=0;
   function split(value){
-    if(typeof value!=='string'||value.length<4096)return value;
-    const parts=[];
-    let end=0;
-    for(const match of value.matchAll(/data:image\/[\w.+-]+;base64,[a-z0-9+/]+=*/gi)){
-      const image=match[0];
-      if(image.length<4096)continue;
+    return splitImageReferences(value,image=>{
       let index=indices.get(image);
       if(index===undefined){index=assets.length;assets.push(image);indices.set(image,index);}
       else reused+=image.length;
-      if(match.index>end)parts.push(value.slice(end,match.index));
-      parts.push(index);
-      end=match.index+image.length;
-    }
-    if(!parts.length)return value;
-    if(end<value.length)parts.push(value.slice(end));
-    return parts;
+      return index;
+    });
   }
   const splitFields=fields=>Object.fromEntries(Object.entries(fields).map(([key,value])=>[key,split(value)]));
   if(!artifact.files)return null;

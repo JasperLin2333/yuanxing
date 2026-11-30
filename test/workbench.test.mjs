@@ -4,6 +4,7 @@ import {promises as fs} from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {Readable} from 'node:stream';
+import {createEditorImageCache} from '../runtime/editor-transfer.mjs';
 import {gunzipSync} from 'node:zlib';
 import {decodeExportArtifact} from '../runtime/export-data.mjs';
 import {offlineExportHTML} from '../runtime/core.mjs';
@@ -58,7 +59,7 @@ test('剪切和粘贴只移除或新增对应卡片，已有 iframe DOM 保持�
 });
 async function sourceRefreshFixture(){
   const app=await fs.readFile(new URL('../runtime/app.mjs',import.meta.url),'utf8'),source=app.slice(app.indexOf('async function refreshSources(){'),app.indexOf('try{if(boot.bundle)'));let respond,started,requests=0,renders=0;const ready=new Promise(resolve=>started=resolve);
-  const state={apiBase:"",readonly:false,dirty:false,saving:false,conflict:false,baseModel:fixture(),clone,loadedRuntimeVersion:"runtime-before",pendingRuntimeVersion:null,runtimeUpdateBlocked:()=>false,flushModelRender(){},reloadUpdatedWorkbench(){state.runtimeReloads=(state.runtimeReloads||0)+1;},sourceRefreshFlight:false,annotationEditorId:null,pendingImages:new Set(),activeCanvasGesture:null,cancelConnection:null,revision:'before',model:fixture(),bundle:{sourcesSignature:'before',images:{}},selected:null,current:null,positions:{},missing:new Set(),history:{rebase(){}},node:()=>null,renderAll:()=>renders++,canvas:()=>renders++,viewer:()=>renders++,renderInspector(){},document:{activeElement:null},fetch:url=>{if(url.endsWith('/status'))return Promise.resolve({ok:true,json:async()=>({revision:'external',sourceVersion:'external'})});requests++;return new Promise(resolve=>{respond=resolve;started();});}};
+  const state={editorImages:createEditorImageCache(),apiBase:"",readonly:false,dirty:false,saving:false,conflict:false,baseModel:fixture(),clone,loadedRuntimeVersion:"runtime-before",pendingRuntimeVersion:null,runtimeUpdateBlocked:()=>false,flushModelRender(){},reloadUpdatedWorkbench(){state.runtimeReloads=(state.runtimeReloads||0)+1;},sourceRefreshFlight:false,annotationEditorId:null,pendingImages:new Set(),activeCanvasGesture:null,cancelConnection:null,revision:'before',model:fixture(),bundle:{sourcesSignature:'before',images:{}},selected:null,current:null,positions:{},missing:new Set(),history:{rebase(){}},node:()=>null,renderAll:()=>renders++,canvas:()=>renders++,viewer:()=>renders++,renderInspector(){},document:{activeElement:null},fetch:url=>{if(url.endsWith('/status'))return Promise.resolve({ok:true,json:async()=>({revision:'external',sourceVersion:'external'})});requests++;return new Promise(resolve=>{respond=resolve;started();});}};
   const context=vm.createContext(state);vm.runInContext(source+'globalThis.runRefresh=refreshSources;',context);
   return {context,ready,run:()=>context.runRefresh(),respond:value=>respond({ok:true,json:async()=>value}),requests:()=>requests,renders:()=>renders};
 }
@@ -195,6 +196,33 @@ test('历史编组不会随复制或粘贴重新带回，页面仍可临时多�
 
 async function setup(root,model=fixture()){await fs.mkdir(path.join(root,'artifact/states'),{recursive:true});await fs.writeFile(path.join(root,'artifact/workbench.json'),JSON.stringify(model));await fs.writeFile(path.join(root,'artifact/states/one.html'),'<button id="go">下一步</button><script>throw Error("不得执行")</script>');await fs.writeFile(path.join(root,'artifact/states/two.html'),'<p>固定结果</p>');return createStore(root);}
 async function request(handler,method,url,data,headers={}){const req=Readable.from(data?[JSON.stringify(data)]:[]);Object.assign(req,{method,url,headers:{host:'127.0.0.1:4318',...headers}});const res={writeHead(status,h){this.status=status;this.headers=h;},end(value){this.value=value;}};await handler(req,res);return res;}
+test('编辑端按原图内容去重，刷新只传缺失图片，旧客户端仍读完整项目',async()=>{
+  const image='data:image/png;base64,'+'A'.repeat(24_000),other=image.replaceAll('A','B');
+  const bundle={model:{title:'更新前'},resources:{one:image,html:'<img src="'+image+'">'},fragments:{part:image},images:{a:image}};
+  const handler=createHandler({load:async()=>bundle},'session'),cache=createEditorImageCache();
+  const call=headers=>request(handler,'GET','/api/project',null,headers);
+  assert.deepEqual(JSON.parse((await call({})).value),bundle);
+  const first=cache.request(),cold=await call(first.headers),payload=JSON.parse(cold.value);
+  assert.equal(payload.assets.length,1);assert.equal(payload.assets[0][1],image);
+  assert.deepEqual(first.decode(payload),bundle);
+  bundle.model.title='更新后';
+  const warm=cache.request(),plain=await call(warm.headers);
+  assert.ok(Buffer.byteLength(plain.value)<1000);
+  assert.deepEqual(warm.decode(JSON.parse(plain.value)),bundle);
+  // 两个并发读取使用自己的请求快照，新增图片只发送一次，图片原文可直接用于复制。
+  const pending=cache.request(),fresh=cache.request();
+  bundle.resources.two=other;bundle.images.b=other;
+  const response=await call(pending.headers),changed=JSON.parse(response.value);
+  assert.deepEqual(changed.assets.map(entry=>entry.length),[1,2]);
+  const original=structuredClone(bundle);
+  delete bundle.resources.one;bundle.images.a=other;
+  assert.deepEqual(fresh.decode(JSON.parse((await call(fresh.headers)).value)),bundle);
+  assert.deepEqual(pending.decode(changed),original);
+  bundle.resources.text='x'.repeat(70_000);
+  const last=cache.request(),zipped=await call({...last.headers,'accept-encoding':'br, gzip'});
+  assert.equal(zipped.headers['Content-Encoding'],'gzip');assert.deepEqual(last.decode(JSON.parse(gunzipSync(zipped.value))),bundle);
+  assert.equal((await call({...last.headers,'accept-encoding':'gzip;q=0'})).headers['Content-Encoding'],undefined);
+});
 test('中文与表情在任意请求分块边界保存后均保持原文',()=>temporary(async root=>{
   const store=await setup(root),handler=createHandler(store,'secret'),original='中文标题 🧩，标记说明与换行\n保持完整';
   for(let offset=0;offset<Buffer.byteLength(original);offset++){

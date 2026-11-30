@@ -1,3 +1,4 @@
+import {createEditorImageCache} from './editor-transfer.mjs';
 import {handoffAncestors,handoffClean,collectHandoff,handoffDocument,handoffPrompt,createDOMPicker} from './handoff.mjs';
 import {clone,migrateNodeState,isDeletedNode,offlineExportHTML,uid,escapeHTML as esc,validate,moduleNodes,orderedModuleNodes,canvasSections,overviewEdges,removeConnections,removeNodes,removeCanvasNodes,reconnectEdge,createLineBranch,connectNodes,nodesInRect,canvasSelection,snapNodeGroup,moveCanvasNodes,routeConnections,placeConnectionLabels,isBranch,History,markdown,expandHTML,readDescription,eligibleEdges,nextContext,initialNodeContext,connectionSides,connectionPoint,connectionPath,connectionDirections,adjustConnectionSegment,adjustConnectionCurvePoint,simplifyConnectionWaypoints,connectionSegmentSnap,canvasNodeWidth,canvasNodeHeight,canvasNodeType,thumbnailLayout,wheelZoomFactor,zoomCamera,restoreView,mergeProject,recycleNodes,recycleCanvasNodes,moveRecycleNodes,cutCanvasSelection,imagePasteTarget,replaceCanvasImage,canvasClipboardAssets,canvasPreviewSignature,canvasPreviewContent} from './core.mjs';
 import {looseConnectionSide,requirementText,canvasExplanation,writeCanvasExplanation,connectionTarget,previewConnection,connectionDisplayPath,connectionPathSamples,connectionPathPointAt,connectionPathProject,connectionCrossArcs,alignCanvasNodes,distributeCanvasNodes,nudgeCanvasNodes,copyCanvasSelection,pasteCanvasSelection} from './core.mjs';
@@ -10,6 +11,7 @@ import {createSelect,closeSelects} from './select.mjs';
 import {mountDocumentPrototype} from './document-player.mjs';
 const $=s=>document.querySelector(s), boot=globalThis.YUANXING_BOOT||{};
 const apiBase=boot.basePath||'';
+const editorImages=boot.readonly?null:createEditorImageCache();
 let baseModel,conflictData=null,pendingRuntimeVersion=null,loadedRuntimeVersion=boot.runtimeVersion;
 let bundle,model,revision,token=boot.token,readonly=!!boot.readonly,dirty=false,saving=false,conflict=false,timer,saveFlight=null;
 let moduleId,selected=null,current=null,mode=null,replaceImage=null,pendingImageReplacement=null;
@@ -163,7 +165,7 @@ async function save(){
   finally{saving=false;saveFlight=null;flushModelRender();}
   })();return saveFlight;
 }
-async function reload(render=true){const r=await fetch(apiBase+'/api/project');if(!r.ok)throw new Error(await r.text());bundle=await r.json();model=bundle.model;baseModel=clone(model);flowContext=clone(model.contextDefaults||{});revision=bundle.revision;dirty=conflict=false;conflictData=null;history.clear();updateHistoryButtons();$('#message').hidden=true;moduleId=model.modules.some(m=>m.id===moduleId)?moduleId:model.entryModule||model.modules[0]?.id;if(render)renderAll();}
+async function reload(render=true){const transfer=editorImages.request();const r=await fetch(apiBase+'/api/project',{headers:transfer.headers});if(!r.ok)throw new Error(await r.text());bundle=transfer.decode(await r.json());model=bundle.model;baseModel=clone(model);flowContext=clone(model.contextDefaults||{});revision=bundle.revision;dirty=conflict=false;conflictData=null;history.clear();updateHistoryButtons();$('#message').hidden=true;moduleId=model.modules.some(m=>m.id===moduleId)?moduleId:model.entryModule||model.modules[0]?.id;if(render)renderAll();}
 async function saveDocumentText(change){
   if(originalReadonly)throw new Error('请在本地工作台修改需求正文。');
   if(saveFlight)await saveFlight;await save();if(dirty||conflict)throw new Error('工作台修改尚未保存，请先处理保存提示。');
@@ -919,7 +921,7 @@ function zoom(factor,event){
 }
 
 function download(content,name,type){const url=URL.createObjectURL(new Blob([content],{type})),a=document.createElement('a');a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}
-async function exportFile(view='review',legacy=false,lightweight=false){
+async function exportFile(view='review',legacy=false,lossless=false){
   if(exporting||conflict||readonly&&!originalReadonly)return;
   exporting=true;closeMenus();const trigger=$('#export-trigger');trigger.disabled=true;trigger.firstChild.textContent='导出中… ';
   try{
@@ -935,10 +937,10 @@ async function exportFile(view='review',legacy=false,lightweight=false){
     let html;
     if(originalReadonly)html=offlineExportHTML(offlineSource,view,{legacy});
     else{
-      const r=await fetch(apiBase+'/api/export',{method:'POST',headers:{'Content-Type':'application/json','Authorization':`Bearer ${token}`},body:JSON.stringify({module:null,entryModule:moduleId,view,legacy,lightweight})});
+      const r=await fetch(apiBase+'/api/export',{method:'POST',headers:{'Content-Type':'application/json','Authorization':`Bearer ${token}`},body:JSON.stringify({module:null,entryModule:moduleId,view,legacy,lightweight:!lossless&&!legacy})});
       if(!r.ok){notice((await r.json()).error);return;}html=await r.text();
     }
-    download(html,`${model.title}-完整评审台${legacy?'-兼容版':lightweight?'-轻量版':''}.html`,'text/html');
+    download(html,`${model.title}-完整评审台${legacy?'-兼容版':lossless?'-原画质':''}.html`,'text/html');
   }finally{exporting=false;trigger.disabled=false;trigger.firstChild.textContent='导出 ';}
 }
 const imageTypes=['image/png','image/jpeg','image/webp'];
@@ -1050,7 +1052,7 @@ async function action(name){
     case 'image-preview-back':backFromImagePreview();break;
     case 'overview':current=null;selected=null;mode=null;renderAll();$('#canvas-viewport').focus({preventScroll:true});break;
     case 'export-all':await exportFile();break;
-    case 'export-lightweight':await exportFile('review',false,true);break;
+    case 'export-lossless':await exportFile('review',false,true);break;
     case 'export-legacy':await exportFile('review',true);break;
   }
 }
@@ -1200,7 +1202,7 @@ async function refreshSources(){
     if(status.runtimeVersion&&loadedRuntimeVersion&&status.runtimeVersion!==loadedRuntimeVersion){if(pendingRuntimeVersion!==status.runtimeVersion){pendingRuntimeVersion=status.runtimeVersion;return;}reloadUpdatedWorkbench();return;}
     pendingRuntimeVersion=null;
     if(status.revision===revision&&status.sourceVersion===bundle.sourceVersion){clearSourceError();return;}
-    const r=await fetch(apiBase+'/api/project');if(!r.ok){await reportSourceError(r);return;}const next=await r.json();
+    const transfer=editorImages.request();const r=await fetch(apiBase+'/api/project',{headers:transfer.headers});if(!r.ok){await reportSourceError(r);return;}const next=transfer.decode(await r.json());
     // 请求发出后可能发生剪切、粘贴及保存；旧响应不能替换更新后的本地状态。
     if(dirty||saving||revision!==requestedRevision||pendingImages.size||activeCanvasGesture||cancelConnection||annotationEditorId||runtimeUpdateBlocked()||document.activeElement?.matches('input,textarea,[contenteditable]'))return;
     clearSourceError();if(next.revision!==revision){history.rebase(baseModel,next.model);model=next.model;baseModel=clone(model);revision=next.revision;bundle=next;selected=null;if(!node(current))current=null;renderAll();}

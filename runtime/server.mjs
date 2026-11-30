@@ -5,7 +5,9 @@ import {createServer} from 'node:http';
 import {createHash,randomBytes,randomUUID} from 'node:crypto';
 import {execFile} from 'node:child_process';
 import {optimizeShareImages} from './share-images.mjs';
-import {inlineHTML} from './resources.mjs';
+import {inlineHTML,readDataURL} from './resources.mjs';
+import {packEditorProject} from './editor-transfer.mjs';
+import {gzip} from 'node:zlib';
 import {promisify} from 'node:util';
 import {exportArtifactTag,createCompatibilityBundle} from './compatibility.mjs';
 import {compactExportBoot,restoreExportBoot,packExportArtifactAsync} from './export-data.mjs';
@@ -17,6 +19,7 @@ import {documentSourceBlocks,documentSourceKey,documentSourceRange,extractDocume
 import {clone,migrateNodeState,isDeletedNode,validate,exportSubset,expandHTML,importManifest,exportIssues,descriptionImagePaths,removeNodes,mergeProject} from './core.mjs';
 const exec=promisify(execFile),tool=path.dirname(fileURLToPath(import.meta.url));
 const sha=value=>createHash('sha256').update(value).digest('hex');
+const gzipEditorProject=promisify(gzip);
 const inside=(root,target)=>target===root||target.startsWith(root+path.sep);
 // 版本探测只读文件元数据，不重复读取和编码页面、图片。ctime 同时覆盖保留 mtime 的替换。
 async function fingerprint(target){
@@ -107,9 +110,21 @@ export async function createStore(root,{builder,validator,extension}={}){
     })();building=job;try{await job;}finally{if(building===job)building=null;}
   }
   async function load(){const {model,revision}=await readModel(),errors=validate(model);if(errors.length)throw new Error(errors.join('；'));await buildIfNeeded(model);const resources={},fragments={},images={},documentSources={},documentSourceVersions={},documentImagePaths={};
-    async function readImage(relative){const file=await safePath(artifact,relative),mime={'.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp'}[path.extname(file).toLowerCase()];if(!mime)throw new Error('图片格式不支持');return `data:${mime};base64,${(await fs.readFile(file)).toString('base64')}`;}
-    async function addFragment(key,trail=[]){if(trail.includes(key))throw new Error('组件循环引用');if(fragments[key]!==undefined)return;const file=await safePath(artifact,key),input=await fs.readFile(file,'utf8'),text=projectExtension?.declarative?freeze(input):await inlineHTML(input,file,artifact);fragments[key]=text;for(const match of text.matchAll(/<!--\s*include:([^>]+?)\s*-->/g))await addFragment(match[1],[...trail,key]);}
-    for(const n of model.nodes){if(n.kind==='note')continue;const file=await safePath(artifact,n.path);if(n.kind==='image'){resources[n.id]=await readImage(n.path);}else{const input=await fs.readFile(file,'utf8');resources[n.id]=projectExtension?.declarative?freeze(input):await inlineHTML(input,file,artifact);for(const match of resources[n.id].matchAll(/<!--\s*include:([^>]+?)\s*-->/g))await addFragment(match[1]);assertOffline(expandHTML(resources[n.id],fragments),n.title,projectExtension?.declarative);}}
+    const fileData=new Map(),pages=new Map();
+    function readAsset(file,mime){
+      if(!fileData.has(file))fileData.set(file,readDataURL(file,mime));
+      return fileData.get(file);
+    }
+    async function readPage(file){
+      if(!pages.has(file)){
+        const input=await fs.readFile(file,'utf8');
+        pages.set(file,projectExtension?.declarative?freeze(input):await inlineHTML(input,file,artifact,readAsset));
+      }
+      return pages.get(file);
+    }
+    async function readImage(relative){const file=await safePath(artifact,relative),mime={'.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp'}[path.extname(file).toLowerCase()];if(!mime)throw new Error('图片格式不支持');return readAsset(file,mime);}
+    async function addFragment(key,trail=[]){if(trail.includes(key))throw new Error('组件循环引用');if(fragments[key]!==undefined)return;const text=await readPage(await safePath(artifact,key));fragments[key]=text;for(const match of text.matchAll(/<!--\s*include:([^>]+?)\s*-->/g))await addFragment(match[1],[...trail,key]);}
+    for(const n of model.nodes){if(n.kind==='note')continue;const file=await safePath(artifact,n.path);if(n.kind==='image'){resources[n.id]=await readImage(n.path);}else{resources[n.id]=await readPage(file);for(const match of resources[n.id].matchAll(/<!--\s*include:([^>]+?)\s*-->/g))await addFragment(match[1]);assertOffline(expandHTML(resources[n.id],fragments),n.title,projectExtension?.declarative);}}
     for(const relative of descriptionImagePaths(model)){try{images[relative]=await readImage(relative);}catch(error){throw new Error(`说明图片无法读取：${relative}（${error.code==='ENOENT'?'文件不存在':error.message}）`);}}
     const sourceFiles=new Map();
     for(const block of documentSourceBlocks(model)){
@@ -122,7 +137,7 @@ export async function createStore(root,{builder,validator,extension}={}){
         const relative=path.posix.normalize(path.posix.join(path.posix.dirname(block.path),match[1]));
         const file=await safePath(root,relative),mime={'.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp'}[path.extname(file).toLowerCase()];
         if(!mime)throw new Error('需求正文图片格式不支持');
-        const key='assets/source-'+sha(relative).slice(0,20)+path.extname(file).toLowerCase();images[key]=`data:${mime};base64,${(await fs.readFile(file)).toString('base64')}`;imagePaths[key]=match[1];replacements.set(match[0],match[0].replace('('+match[1]+')','('+key+')'));
+        const key='assets/source-'+sha(relative).slice(0,20)+path.extname(file).toLowerCase();images[key]=await readAsset(file,mime);imagePaths[key]=match[1];replacements.set(match[0],match[0].replace('('+match[1]+')','('+key+')'));
       }
       text=text.replace(/`[^`]*`|!\[[^\]\n]*\]\(([^)\n]+)\)/g,match=>replacements.get(match)||match);documentSources[documentSourceKey(block)]=text;
     }
@@ -238,7 +253,7 @@ export async function createStore(root,{builder,validator,extension}={}){
   }
   return {root,artifact,load,status,readModel,save,saveDocumentSource,upload,importClipboard,check,extension:projectExtension};
 }
-export async function standalone(bundle,{module,entryModule,view='review',flow,extension,legacy=false,lightweight=false}={}){
+export async function standalone(bundle,{module,entryModule,view='review',flow,extension,legacy=false,lightweight=true}={}){
   const projectExtension=typeof extension==='string'?await loadProjectExtension(extension):extension;
   if(!['review','prototype','document'].includes(view))throw new Error('导出视图不正确');
   const source=migrateNodeState(bundle.model),recycled=source.nodes.filter(node=>isDeletedNode(source,node)).map(n=>n.id);
@@ -287,7 +302,19 @@ export function createHandler(store,token,{basePath="",projectId,projects,launch
   try{const url=new URL(req.url,'http://localhost');const host=req.headers.host||'';if(!/^(127\.0\.0\.1|localhost)(:\d+)?$/.test(host))return send(403,{error:'仅允许本机访问'});
     if(['PUT','POST','DELETE'].includes(req.method)){if(req.headers.authorization!==`Bearer ${token}`||req.headers.origin&&new URL(req.headers.origin).host!==host)return send(403,{error:'请求来源不正确'});}
     if(req.method==='GET'&&url.pathname==='/api/launcher')return send(200,{app:'yuanxing',identity:launcherIdentity});
-    if(req.method==='GET'&&url.pathname==='/api/project')return send(200,await store.load());
+    if(req.method==='GET'&&url.pathname==='/api/project'){
+      const bundle=await store.load(),inventory=req.headers['x-yuanxing-images'];
+      if(typeof inventory!=='string'||inventory.split(',',1)[0]!=='v1')return send(200,bundle);
+      const data=JSON.stringify(packEditorProject(bundle,inventory,sha));
+      const gzipAccepted=(req.headers['accept-encoding']||'').split(',').some(item=>{
+        const [coding,quality]=item.trim().toLowerCase().split(/\s*;\s*q=/);
+        return coding==='gzip'&&(quality===undefined||Number(quality)>0);
+      });
+      const compressed=data.length>=65536&&gzipAccepted;
+      const result=compressed?await gzipEditorProject(data,{level:1}):data;
+      res.writeHead(200,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store',...(compressed?{'Content-Encoding':'gzip'}:{})});
+      return res.end(result);
+    }
     if(req.method==='GET'&&url.pathname==='/api/project/status')return send(200,await store.status());
     if(req.method==='PUT'&&url.pathname==='/api/project'){const data=await body(req);return send(200,await store.save(data.model,data.revision,data.baseModel));}
     if(req.method==='POST'&&url.pathname==='/api/image')return send(200,await store.upload(await body(req)));
@@ -297,7 +324,7 @@ export function createHandler(store,token,{basePath="",projectId,projects,launch
     if(req.method==='GET'&&url.pathname==='/'){const runtimeVersion=(await store.status()).runtimeVersion,projectKey=sha(store.root);let html=await fs.readFile(path.join(tool,'index.html'),'utf8');html=html.replace('<script type="module" src="/app.mjs">',`<script>globalThis.YUANXING_BOOT={...${JSON.stringify({token,basePath,projectId,projects,runtimeVersion,projectKey}).replace(/</g,"\\u003c")}};</script><script type="module" src="/app.mjs">`);if(basePath)html=html.replace('href="/style.css"',`href="${basePath}/style.css"`).replace('src="/app.mjs"',`src="${basePath}/app.mjs"`);return send(200,html,'text/html');}
     if(req.method==='GET'&&url.pathname==='/extension.mjs')return send(200,store.extension?await extensionSource(store.extension,store.extension.entry,basePath):await fs.readFile(path.join(tool,'extension.mjs'),'utf8'),'text/javascript');
     if(req.method==='GET'&&url.pathname.startsWith('/project-extension/')){const file=url.pathname.slice('/project-extension/'.length);if(!store.extension?.files.includes(file))return send(404,{error:'扩展资源不存在'});return send(200,await extensionSource(store.extension,file,basePath),'text/javascript');}
-    if(req.method==='GET'&&['/app.mjs','/artifact-codec.mjs','/document.mjs','/document-player.mjs','/handoff.mjs','/select.mjs','/core.mjs','/node-state.mjs','/routing.mjs','/library.mjs','/player.mjs','/updates.mjs','/style.css','/libavoid.min.js','/libavoid-routing.js'].includes(url.pathname))return send(200,await fs.readFile(path.join(tool,url.pathname.slice(1)),'utf8'),url.pathname.endsWith('.css')?'text/css':'text/javascript');
+    if(req.method==='GET'&&['/app.mjs','/editor-transfer.mjs','/artifact-codec.mjs','/document.mjs','/document-player.mjs','/handoff.mjs','/select.mjs','/core.mjs','/node-state.mjs','/routing.mjs','/library.mjs','/player.mjs','/updates.mjs','/style.css','/libavoid.min.js','/libavoid-routing.js'].includes(url.pathname))return send(200,await fs.readFile(path.join(tool,url.pathname.slice(1)),'utf8'),url.pathname.endsWith('.css')?'text/css':'text/javascript');
     send(404,{error:'入口不存在'});
   }catch(error){const detail=String(error.stderr||'').match(/ValueError:\s*([\s\S]*)/)?.[1]?.trim();send(error.status||400,{error:detail||error.message,...error.details});}
 };}

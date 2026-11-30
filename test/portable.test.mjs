@@ -34,7 +34,7 @@ test('从同一来源导出三种离线单文件，所有可执行脚本都能�
     const scripts=[...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)].filter(m=>!m[1].includes('text/plain')&&!m[1].includes('application/json'));
     assert.equal(scripts.length,3);
     for(const [,attrs,source] of scripts){const result=spawnSync(process.execPath,['--check',...(attrs.includes('module')?['--input-type=module']:[])],{input:source,encoding:'utf8'});assert.equal(result.status,0,result.stderr);}
-    assert(html.includes(`"view":"${view}"`));assert(html.includes('普通成员访问'));assert(html.includes('Copyright (c) 2023 Arjun Barrett'));assert(!html.includes('GNU LESSER GENERAL PUBLIC LICENSE'));assert(!html.includes('Apache License'));assert(!html.includes('data-action="export-lightweight"'));
+    assert(html.includes(`"view":"${view}"`));assert(html.includes('普通成员访问'));assert(html.includes('Copyright (c) 2023 Arjun Barrett'));assert(!html.includes('GNU LESSER GENERAL PUBLIC LICENSE'));assert(!html.includes('Apache License'));assert(!html.includes('data-action="export-lossless"'));
   }
 });
 

@@ -104,7 +104,7 @@ export function optimizePng(input,{lightweight=false}={}){
   let pixels;
   try{pixels=decodeRows(Buffer.concat(idat),width,height,channels);}catch{return input;}
   if(!pixels)return input;
-  // 小色集保留全部颜色，含大量颜色的截图仅在显式轻量导出时合并相邻色阶。
+  // 小色集保留全部颜色，含大量颜色的截图仅在轻量导出时合并相邻色阶。
   const colors=new Set();
   if(lightweight)for(let i=0;i<pixels.length&&colors.size<=1024;i+=channels)colors.add((pixels[i]<<16)|(pixels[i+1]<<8)|pixels[i+2]);
   const simplify=colors.size>1024;
