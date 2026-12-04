@@ -21,6 +21,7 @@ node scripts/yuanxing.mjs apply --root <目录> --base <修改前JSON> --model <
 node scripts/yuanxing.mjs updates add --root <目录> --text <变更说明> [--date YYYY-MM-DD] [--section 章节或位置] [--before 原文] [--after 新文] [--node 页面标识] [--label 跳转名称] [--id 标识]
 node scripts/yuanxing.mjs updates list --root <目录> [--json]
 node scripts/yuanxing.mjs locate --root <目录> [--query 关键词或页面标识] [--module 模块标识] [--limit 6] [--json]
+node scripts/yuanxing.mjs design-clean --input <设计导出.json> [--out <清洗结果.json>] [--tokens] [--styles]
 node scripts/yuanxing.mjs check --root <目录>
 node scripts/yuanxing.mjs serve --root <目录> [--port 4318] [--open]
 node scripts/yuanxing.mjs export --root <目录> --view review|prototype|document [--module 标识] [--flow 标识] [--out 文件.html] [--replace] [--lossless | --lightweight | --legacy-data]
@@ -35,7 +36,7 @@ function options(args){
   const result={_:[]};
   for(let i=0;i<args.length;i++){
     const value=args[i];if(!value.startsWith('--')){result._.push(value);continue;}
-    const key=value.slice(2);if(['open','replace','diagram','json','reuse','no-browser','legacy-data','lightweight','lossless'].includes(key))result[key]=true;
+    const key=value.slice(2);if(['open','replace','diagram','json','reuse','no-browser','legacy-data','lightweight','lossless','tokens','styles'].includes(key))result[key]=true;
     else{if(!args[i+1]||args[i+1].startsWith('--'))throw new Error(`缺少 --${key} 的值`);result[key]=args[++i];}
   }return result;
 }
@@ -75,6 +76,12 @@ export async function run(args,{sessionToken}={}){
     const {locateProject,formatLocateResult}=await import('../runtime/locate.mjs');
     const result=await locateProject(path.resolve(required(flags,'root')),{query:flags.query,module:flags.module,limit:flags.limit===undefined?6:Number(flags.limit)});
     console.log(flags.json?JSON.stringify(result,null,2):formatLocateResult(result));return result;
+  }
+  if(command==='design-clean'){
+    const {cleanDesignFile,formatCleanSummary}=await import('../runtime/design-clean.mjs');
+    const input=flags.input||flags._[0];if(!input)throw new Error('请指定 --input <设计导出.json>');
+    const {cleaned,text,outPath}=await cleanDesignFile(input,{outPath:flags.out,includeTokens:!!flags.tokens,includeStyles:!!flags.styles});
+    console.log(outPath?formatCleanSummary(cleaned,outPath):text.trimEnd());return cleaned;
   }
   if(command==='serve'&&!process.env.YUANXING_WATCH_CHILD){
     const port=Number(flags.port||4318);if(!Number.isInteger(port)||port<1||port>65535)throw new Error('端口应为 1～65535');

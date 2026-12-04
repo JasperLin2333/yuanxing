@@ -23,6 +23,7 @@ When iterating on a real product with an AI assistant, pure chat-generated HTML 
 | Asks AI to redraw an entire legacy system just to add one button or modal | **Screenshot + Incremental HTML**: Keep existing UI screenshots with clickable hotspots and only generate the changed pages |
 | Generates 15 disconnected static HTML files with no user flow overview | **3 Synchronized Views in One Project**: **Flow Canvas** (branches & routing), **Interactive Prototype** (real DOM interactions), and **Living PRD** |
 | PRD Markdown and prototype UI drift out of sync after the first review | **Two-Way Markdown Sync**: Embed live interactive pages directly inside the PRD; edits in the workbench write back to source `.md` files |
+| Final UI mockups redesign interactions and leave hidden edge cases undocumented | **Design-to-Spec Red-Team Audit**: Compress exported design JSON via `design-clean`, diff against your PRD to surface missing states/dead-ends, then sync using UI screenshots + hotspots |
 | Stakeholders need Node.js or dev servers just to review a draft | **Single-File Offline HTML Delivery**: Export one compressed, self-contained HTML containing all 3 views — double-click to inspect and re-export offline |
 
 ---
