@@ -77,6 +77,10 @@ test('清洗社区 JSON Exporter 导出：大幅降噪、保留完整文案并�
   assert.equal(cleaned.diagnostics.duplicateTextsInScreen[0].duplicates[0].text,'输入关键词开始检索');
   assert.equal(cleaned.diagnostics.placeholderTexts.length,1);
   assert.deepEqual(cleaned.diagnostics.placeholderTexts[0].texts,['二级标题']);
+  assert.equal(cleaned.diagnostics.screensSummary.length,2);
+  assert.equal(cleaned.diagnostics.crossScreenTextDiff.length,1);
+  assert.deepEqual(cleaned.diagnostics.crossScreenTextDiff[0].added,['查看订单履约明细']);
+  assert(cleaned.diagnostics.crossScreenTextDiff[0].removed.includes('二级标题'));
   assert.deepEqual(cleaned.tokens.colors,['rgb(255, 255, 255)','rgb(0, 195, 71)']);
 
   const cli=spawnSync(process.execPath,[path.join(rootDir,'scripts/yuanxing.mjs'),'design-clean','--input',input,'--out',output,'--tokens'],{encoding:'utf8'});
@@ -84,6 +88,7 @@ test('清洗社区 JSON Exporter 导出：大幅降噪、保留完整文案并�
   assert(cli.stdout.includes('设计稿清洗完成'));
   assert(cli.stdout.includes('同屏重复文案线索'));
   assert(cli.stdout.includes('游离小帧'));
+  assert(cli.stdout.includes('相邻屏文案变化'));
 });
 
 test('清洗 Figma REST/Plugin 节点树：识别显式隐藏层、组件变体与 Prototype 跳转连线',()=>{

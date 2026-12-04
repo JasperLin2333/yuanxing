@@ -190,7 +190,9 @@ export function cleanDesignJson(raw,{includeTokens=false,includeStyles=false,max
     prototypeLinks:[],
     strayTopLevelFrames:[],
     duplicateTextsInScreen:[],
-    placeholderTexts:[]
+    placeholderTexts:[],
+    screensSummary:[],
+    crossScreenTextDiff:[]
   };
   const counters={rawNodes:0,retainedNodes:0,textCount:0};
 
@@ -276,17 +278,24 @@ export function cleanDesignJson(raw,{includeTokens=false,includeStyles=false,max
     }
   }
 
-  // 按顶层页面扫描重复长文案（可暴露被插件丢弃 visible:false 的叠层隐藏区）与占位文案
+  // 按顶层页面扫描逐屏摘要、跨屏文案变化、重复长文案（可暴露叠层隐藏区）与占位文案
   function gatherCleanTexts(node,bucket=[]){
     if(!node||typeof node!=='object')return bucket;
     if(node.text)bucket.push(node.text);
     for(const child of node.c||[])gatherCleanTexts(child,bucket);
     return bucket;
   }
+  function countHidden(node){
+    if(!node||typeof node!=='object')return 0;
+    return (node.hidden?1:0)+(node.c||[]).reduce((sum,child)=>sum+countHidden(child),0);
+  }
+  const strayIndices=new Set(diagnostics.strayTopLevelFrames.map(item=>item.index));
   const screensToScan=topScreens.length?topScreens:(tree?[tree]:[]);
+  const mainScreenEntries=[];
   screensToScan.forEach((screen,index)=>{
     const screenLabel=`#${index+1} ${screen.name||screen.t}`;
     const texts=gatherCleanTexts(screen,[]);
+    const uniqueTexts=[...new Set(texts)];
     const counts=new Map();
     const placeholders=new Set();
     for(const text of texts){
@@ -296,7 +305,20 @@ export function cleanDesignJson(raw,{includeTokens=false,includeStyles=false,max
     const dups=[...counts.entries()].filter(([,count])=>count>=2).map(([text,count])=>({text,count}));
     if(dups.length)diagnostics.duplicateTextsInScreen.push({screen:screenLabel,duplicates:dups});
     if(placeholders.size)diagnostics.placeholderTexts.push({screen:screenLabel,texts:[...placeholders]});
+    if(!strayIndices.has(index)){
+      const summary={screen:screenLabel,...(screen.size?{size:screen.size}:{}),textCount:texts.length,hiddenCount:countHidden(screen),texts:uniqueTexts};
+      diagnostics.screensSummary.push(summary);
+      mainScreenEntries.push({label:screenLabel,set:new Set(uniqueTexts)});
+    }
   });
+  for(let i=1;i<mainScreenEntries.length;i++){
+    const prev=mainScreenEntries[i-1],curr=mainScreenEntries[i];
+    const added=[...curr.set].filter(t=>!prev.set.has(t));
+    const removed=[...prev.set].filter(t=>!curr.set.has(t));
+    if(added.length||removed.length){
+      diagnostics.crossScreenTextDiff.push({from:prev.label,to:curr.label,added,removed});
+    }
+  }
 
   const tokens=includeTokens?summarizeTokens(designTokens):null;
   const result={
@@ -359,6 +381,15 @@ export function formatCleanSummary(cleaned,outPath){
   }
   if(diagnostics.placeholderTexts.length){
     lines.push(`占位文案：${diagnostics.placeholderTexts.map(item=>`${item.screen}[${item.texts.join(', ')}]`).join('；')}`);
+  }
+  if(diagnostics.crossScreenTextDiff.length){
+    lines.push(`相邻屏文案变化（共 ${diagnostics.crossScreenTextDiff.length} 组迁移）：`);
+    for(const diff of diagnostics.crossScreenTextDiff.slice(0,10)){
+      const parts=[];
+      if(diff.removed.length)parts.push(`消失[${diff.removed.slice(0,5).join('、')}${diff.removed.length>5?'…':''}]`);
+      if(diff.added.length)parts.push(`新增[${diff.added.slice(0,5).join('、')}${diff.added.length>5?'…':''}]`);
+      lines.push(`  - ${diff.from} → ${diff.to}：${parts.join('｜')}`);
+    }
   }
   if(outPath)lines.push(`输出：${outPath}`);
   return lines.join('\n');
