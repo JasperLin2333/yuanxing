@@ -101,8 +101,9 @@ export async function openWorkbench(target,{home=launcherHome(),browser=true,pro
         }finally{await log.close();}
       }
       const deadline=Date.now()+30000;
+      let wait=30;
       while(Date.now()<deadline){
-        status=await probe(target.port);if(status)break;await delay(250);
+        status=await probe(target.port);if(status)break;await delay(wait);wait=Math.min(200,Math.round(wait*1.6));
       }
       if(status?.app!=='yuanxing'||status.identity!==identity)throw new Error('工作台未能启动，请查看 '+path.join(home,'workbench.log'));
     }

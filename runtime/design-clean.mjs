@@ -349,15 +349,20 @@ export async function cleanDesignFile(inputPath,{outPath,includeTokens=false,inc
   let parsed;
   try{parsed=JSON.parse(rawText);}catch(error){throw new Error(`无法解析 JSON 文件 ${resolvedInput}：${error.message}`,{cause:error});}
   const cleaned=cleanDesignJson(parsed,{includeTokens,includeStyles});
-  // 先序列化计算清洗体积，再写入 stats
-  const provisional=JSON.stringify(cleaned,null,2)+'\n';
-  const cleanBytes=Buffer.byteLength(provisional,'utf8');
-  const reductionPercent=rawBytes>0?Number(((1-cleanBytes/rawBytes)*100).toFixed(1)):0;
-  cleaned.stats={...cleaned.stats,rawBytes,cleanBytes,reductionPercent};
-  const outputText=JSON.stringify(cleaned,null,2)+'\n';
-  cleaned.stats.cleanBytes=Buffer.byteLength(outputText,'utf8');
-  cleaned.stats.reductionPercent=rawBytes>0?Number(((1-cleaned.stats.cleanBytes/rawBytes)*100).toFixed(1)):0;
-  const finalText=JSON.stringify(cleaned,null,2)+'\n';
+  // 一次序列化计算精确清洗体积，避免多兆设计稿重复整棵 JSON.stringify。
+  cleaned.stats={...cleaned.stats,rawBytes,cleanBytes:0,reductionPercent:0};
+  const baseText=JSON.stringify(cleaned,null,2)+'\n';
+  const baseBytes=Buffer.byteLength(baseText,'utf8');
+  let cleanBytes=baseBytes,reductionPercent=0;
+  for(let iter=0;iter<4;iter++){
+    const nextPct=rawBytes>0?Number(((1-cleanBytes/rawBytes)*100).toFixed(1)):0;
+    const nextBytes=baseBytes+(String(cleanBytes).length-1)+(String(nextPct).length-1);
+    if(nextBytes===cleanBytes&&nextPct===reductionPercent)break;
+    cleanBytes=nextBytes;reductionPercent=nextPct;
+  }
+  cleaned.stats.cleanBytes=cleanBytes;
+  cleaned.stats.reductionPercent=reductionPercent;
+  const finalText=baseText.replace(/"cleanBytes": 0,\n(\s*)"reductionPercent": 0/,`"cleanBytes": ${cleanBytes},\n$1"reductionPercent": ${reductionPercent}`);
   if(outPath){
     const resolvedOut=path.resolve(outPath);
     await fs.mkdir(path.dirname(resolvedOut),{recursive:true});
@@ -392,5 +397,6 @@ export function formatCleanSummary(cleaned,outPath){
     }
   }
   if(outPath)lines.push(`输出：${outPath}`);
+  lines.push('[接下来] 结合单屏 PNG 与旧 PRD 做交互对比和红队反审，先产分级清单待拍板，再回写正文与工作台。');
   return lines.join('\n');
 }

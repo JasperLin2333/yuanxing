@@ -55,6 +55,9 @@ test('自动重载避开未保存编辑、拖动、弹窗和完整原型体验�
 test('原型内仍在执行、上传或输入未提交时不自动重载，存储失败也不重载',()=>{
  const {state}=runtimeContext(),doc={activeElement:null,querySelector:()=>({}),querySelectorAll:()=>[]};state.frames={one:{isConnected:true,contentDocument:doc}};assert.equal(state.reloadUpdatedWorkbench(),false);
  doc.querySelector=()=>null;doc.querySelectorAll=()=>[{type:'text',value:'尚未提交',defaultValue:''}];assert.equal(state.reloadUpdatedWorkbench(),false);
+ const select={tagName:'SELECT',size:0,selectedIndex:0,options:[{selected:true,defaultSelected:false},{selected:false,defaultSelected:false}]};
+ doc.querySelectorAll=selector=>selector==='input,textarea,select'?[select]:[];
+ assert(!state.runtimeUpdateBlocked());select.selectedIndex=1;assert(state.runtimeUpdateBlocked());
  state.frames={};state.sessionStorage.setItem=()=>{throw Error('无法存储');};assert.equal(state.reloadUpdatedWorkbench(),false);assert(!state.reloaded);
 });
 test('保存响应返回前的新编辑保留，AI 的独立文案也合入且继续保存',async()=>{
@@ -93,4 +96,37 @@ test('冲突选择只决定冲突项，冲突提示后继续编辑的独立内�
  const message={dataset:{}},state={clone,mergeProject,validate,model:local,baseModel:clone(baseline),revision:'old',conflict:false,conflictData:null,dirty:true,history:{push(){}},notice(text,actions){state.actions=actions;},download(){},renderAll(){},scheduleSave(){state.scheduled=true;}};
  const context=vm.createContext(state);vm.runInContext(app.slice(app.indexOf('function showCollaborationConflict('),app.indexOf('async function save(){')),context);
  context.showCollaborationConflict({model:remote,revision:'remote',conflicts:['nodes/one/title']},local,baseline);context.model.nodes[0].x=1000;context.resolveCollaborationConflict('remote');assert.equal(context.model.nodes[0].title,'AI 标题');assert.equal(context.model.nodes[0].description,'AI 文案');assert.equal(context.model.nodes[0].x,1000);assert.equal(context.conflict,false);assert.equal(context.dirty,true);
+});
+
+test('隔离的详情页由当前页面桥确认忙闲，缺少确认仍保护输入',()=>{
+ const {state}=runtimeContext(),frame={isConnected:true,contentDocument:null,dataset:{bridge:'page'}};
+ state.frames.one=frame;
+ assert(state.runtimeUpdateBlocked());
+ frame.dataset.editing='idle';assert(!state.runtimeUpdateBlocked());
+ frame.dataset.editing='busy';assert(state.runtimeUpdateBlocked());
+});
+test('切回页面立即检查，忙碌、运行时二次确认与请求中连续变更均不等下一次定时探测',async()=>{
+ const handlers={},streams=[],timers=new Map();let id=0,calls=0,resolve;
+ const listen=(name,fn)=>{handlers[name]=fn;};
+ const context=vm.createContext({
+   window:{addEventListener:listen},document:{hidden:false,addEventListener:listen},apiBase:'/p/alpha',
+   EventSource:class{
+     constructor(url){assert.equal(url,'/p/alpha/api/project/events');streams.push(this);}
+     addEventListener(k,fn){this[k]=fn;}
+     close(){this.closed=true;}
+   },
+   setTimeout(fn,delay){timers.set(++id,{fn,delay});return id;},clearTimeout(key){timers.delete(key);},
+   refreshSources(){calls++;if(calls===1)return 'busy';if(calls===2)return 'confirm';if(calls===3)return new Promise(done=>resolve=done);}
+ });
+ const run=()=>{assert.equal(timers.size,1);const [key,job]=timers.entries().next().value;timers.delete(key);return job.fn();};
+ const delay=()=>timers.values().next().value.delay;
+ vm.runInContext(app.slice(app.indexOf('function startSourceSync(){'),app.indexOf('try{if(boot.bundle)'))+'startSourceSync();',context);
+ streams[0].ready();streams[0].change();await run();assert(delay()<1000);
+ await run();assert(delay()<1000);
+ const flight=run();streams[0].change();streams[0].change();assert.equal(timers.size,0);
+ resolve();await flight;assert(delay()<200);await run();assert.equal(calls,4);
+ streams[0].onerror();await run();assert(delay()<=3500);
+ context.document.hidden=true;handlers.visibilitychange();assert(streams[0].closed);assert.equal(timers.size,0);
+ context.document.hidden=false;handlers.visibilitychange();assert.equal(streams.length,2);assert(delay()<200);
+ handlers.pagehide();assert(streams[1].closed);handlers.pageshow();assert.equal(streams.length,3);assert(delay()<200);
 });

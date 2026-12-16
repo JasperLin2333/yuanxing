@@ -172,3 +172,43 @@ test('修订含图片的原文保留实际图片路径，未授权请求不写�
   await f.store.saveDocumentSource(f.change(1,shown,shown.replace('原说明','新说明')));assert.equal(await fs.readFile(path.join(f.root,'需求.md'),'utf8'),text.replace('原说明','新说明'));
   const handler=createHandler(f.store,'session'),request=Readable.from([]);Object.assign(request,{method:'PUT',url:'/api/document/source',headers:{host:'localhost:4318'}});let status;await handler(request,{writeHead(code){status=code;},end(){}});assert.equal(status,403);
 });
+
+test('移动原型跨段落和分栏可还原，原文、标红、尺寸不变',async()=>{
+  const {placeDocumentPrototype,pairDocumentPrototype,stackDocumentColumns,documentColumnWidths,exportDocumentMarkdown}=await import('../runtime/document.mjs');
+  const model=sample(),source={id:'section',type:'source',path:'需求.md',section:'功能',important:['保留']};
+  const page={id:'page',type:'prototype',node:'detail',frameScale:.65};
+  const doc=model.document={version:1,blocks:[source,page]};
+  const bundle={documentSources:{[documentSourceKey(source)]:'## 功能\n保留'}};
+  const original=exportDocumentMarkdown(model,bundle);
+  assert(pairDocumentPrototype(model,'page','section'));
+  const group=doc.blocks[0];
+  assert.deepEqual(documentColumnWidths([50,50],0,70),[85,15]);
+  assert.deepEqual(documentColumnWidths([25,25,25,25],1,-5),[25,20,30,25]);
+  assert(stackDocumentColumns(model,group.id));
+  assert.deepEqual(doc.blocks,[source,page]);
+  assert(pairDocumentPrototype(model,'page','section'));
+  assert(placeDocumentPrototype(model,'page',{container:doc.blocks[0].columns[0].id,source:source.id,after:'功能'}));
+  assert.deepEqual(doc.blocks,[source,page]);assert.deepEqual(page.placement,{source:source.id,after:'功能'});
+  assert.equal(exportDocumentMarkdown(model,bundle),original);
+  assert.deepEqual(validate(model),[]);
+  assert(!placeDocumentPrototype(model,'page',{container:'@document',source:'unknown',after:'功能'}));
+  assert(placeDocumentPrototype(model,'page',{container:'@document',before:'section'}));
+  assert.deepEqual(doc.blocks,[page,source]);assert.equal(page.placement,undefined);
+  assert.equal(page.frameScale,.65);assert.deepEqual(source.important,['保留']);
+  page.placement={source:'section',after:'功能',width:-5};assert.match(validate(model).join(),/段落位置/);
+});
+
+test('段落插图与默认折叠跟随工作台标题改名，离线编译只保留阅读功能',async t=>{
+  const {root,model}=await project(t),source={id:'s',type:'source',path:'需求.md',section:'说明',folded:['例外']};
+  const page={id:'p',type:'prototype',node:'detail',placement:{source:'s',after:'例外'}};
+  model.document={version:1,blocks:[source,page]};
+  await fs.writeFile(path.join(root,'需求.md'),'## 说明\n正文\n### 例外\n必须检查');
+  await fs.writeFile(path.join(root,'artifact/workbench.json'),JSON.stringify(model));
+  const store=await createStore(root),bundle=await store.load(),key=documentSourceKey(source);
+  const next=await store.saveDocumentSource({id:'s',key,version:bundle.documentSourceVersions[key],line:2,before:'例外',value:'其他限制'});
+  const [rules,preview]=next.model.document.blocks;
+  assert.deepEqual(rules.folded,['其他限制']);assert.equal(preview.placement.after,'其他限制');
+  const html=await standalone(await store.load(),{view:'document'});
+  assert(html.includes('doc-fold'));assert(!html.includes('function documentLayoutControls('));
+  assert.equal(await fs.readFile(path.join(root,'需求.md'),'utf8'),'## 说明\n正文\n### 其他限制\n必须检查');
+});

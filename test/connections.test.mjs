@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import vm from 'node:vm';
-import {clone,looseConnectionSide,connectionPoint,connectionDirections,connectionTarget,connectionDisplayPath,connectionPathSamples,connectionPathProject,connectionCrossArcs,previewConnection,routeConnections,overviewEdges,createLineBranch,lineBranchSplit,connectNodes,reconnectEdge,isBranch,moveCanvasNodes,snapNodePosition,validate,canvasNodeWidth,canvasNodeHeight,placeConnectionLabels,History} from '../runtime/core.mjs';
+import {connectionKey,removeConnections,clone,looseConnectionSide,connectionPoint,connectionDirections,connectionTarget,connectionDisplayPath,connectionPathSamples,connectionPathProject,connectionCrossArcs,previewConnection,routeConnections,overviewEdges,createLineBranch,lineBranchSplit,connectNodes,reconnectEdge,isBranch,moveCanvasNodes,snapNodePosition,validate,canvasNodeWidth,canvasNodeHeight,placeConnectionLabels,History} from '../runtime/core.mjs';
 
 const source=await readFile(new URL('../runtime/app.mjs',import.meta.url),'utf8');
 const page=(id,x,y)=>({id,module:'flow',kind:'note',title:id,x,y,width:1280,height:800,description:''});
@@ -56,7 +56,7 @@ function controllerFixture(){
   const classList=()=>{const names=new Set();return {add:n=>names.add(n),remove:n=>names.delete(n),contains:n=>names.has(n),toggle(n,on){if(on)names.add(n);else names.delete(n);}};};
   const element=()=>({dataset:{},attrs:{},style:{},classList:classList(),setAttribute(k,v){this.attrs[k]=v;},append(){},remove(){this.removed=true;},focus(){}});
   const svg=element(),world=element(),viewport=element(),cards=new Map(model.nodes.map(n=>[n.id,element()]));
-  const state={model,selected:null,spacePressed:false,readonly:false,camera:{scale:1},cancelConnection:null,activeCanvasGesture:null,connectionTarget,looseConnectionSide,notices:[],notice(text){state.notices.push(text);},connectionDisplayPath,previewConnection,connectionPoint,connectionDirections,overviewEdges,createLineBranch,connectNodes,reconnectEdge,clone,
+  const state={model,connectionKey,highlightCards(){},selected:null,spacePressed:false,readonly:false,camera:{scale:1},cancelConnection:null,activeCanvasGesture:null,connectionTarget,looseConnectionSide,notices:[],notice(text){state.notices.push(text);},connectionDisplayPath,previewConnection,connectionPoint,connectionDirections,overviewEdges,createLineBranch,connectNodes,reconnectEdge,clone,
     activeCanvasNodes:()=>state.model.nodes,canvasPoint:e=>[e.clientX,e.clientY],closeMenus(){},renderInspector(){},drawLines(){},writes:0,undo:[],edit(fn){state.undo.push(clone(state.model));fn(state.model);state.writes++;},
     requestAnimationFrame(fn){frames.set(++frameId,fn);return frameId;},cancelAnimationFrame(id){frames.delete(id);},
     $:selector=>selector==='#lines'?svg:selector==='#canvas-world'?world:viewport,
@@ -64,7 +64,7 @@ function controllerFixture(){
   vm.runInContext(source.slice(source.indexOf('function dragConnection('),source.indexOf('function editConnectionLabel(')),vm.createContext(state));
   const event=(type,x,y,extra={})=>({type,clientX:x,clientY:y,pointerId:1,button:0,target:{closest:selector=>selector==='#canvas-viewport'?viewport:null},preventDefault(){},stopPropagation(){},stopImmediatePropagation(){},...extra});
   const beginFork=()=>{const {split,route}=splitLine(state.model),fixed={id:'draft-fork',kind:'note',presentation:'branch',x:split.point[0]-8,y:split.point[1]-8};state.dragConnection(event('pointerdown',split.point[0],split.point[1]-28),fixed,split.side,null,'to',{edgeId:'ab',point:split.point,route});return {split,fixed};};
-  return {state,listeners,event,beginFork};
+  return {state,listeners,event,beginFork,viewport,frames,svg};
 }
 test('分叉既能拖拽松手提交，也能点击再选目标；取消与无目标不写入数据',()=>{
   for(const mode of ['drag','click','cancel','outside']){
@@ -86,12 +86,36 @@ test('扩展已有分叉不再插入连接点；重复连线与原地改接不�
   const display=overviewEdges(s.model).find(e=>e.id==='ab'),original=clone(s.model.edges.find(e=>e.id==='ab'));
   s.dragConnection(event('pointerdown',1000,145),branch,display.fromSide,display);listeners.get('pointerup')(event('pointerup',1000,145));assert.equal(s.writes,2);assert.deepEqual(s.model.edges.find(e=>e.id==='ab'),original);
 });
+test('换端口、反向拖线或把第三条线改到已有节点对时只选中原线，不写历史',()=>{
+  for(const reverse of [true,false]){
+    const {state:s,listeners,event}=controllerFixture(),before=clone(s.model);
+    const [a,b]=s.model.nodes;
+    s.dragConnection(event('pointerdown',reverse?1200:200,0),reverse?b:a,'top');
+    listeners.get('pointerup')(event('pointerup',reverse?200:1200,0));
+    assert.equal(s.writes,0);assert.equal(s.selected.id,'ab');assert.deepEqual(s.model,before);
+    assert.equal(connectNodes(s.model,reverse?'b':'a',reverse?'a':'b','bottom','top'),null);
+  }
+  const {state:s,listeners,event}=controllerFixture();
+  const id=connectNodes(s.model,'b','c','bottom','top'),edge=s.model.edges.find(e=>e.id===id),before=clone(s.model);
+  s.dragConnection(event('pointerdown',1200,700),s.model.nodes[1],'bottom',edge);
+  listeners.get('pointerup')(event('pointerup',400,145));
+  assert.equal(s.writes,0);assert.equal(s.selected.id,'ab');
+  assert.equal(reconnectEdge(s.model,id,'to','a','right'),false);assert.deepEqual(s.model,before);
+});
+test('隐藏的返回操作不占用画布，别名改锚点不改真实来源或绑定',()=>{
+  const m=fixture();m.nodes.push({...page('detail',0,0),canvas:false,overviewAlias:'a'});
+  m.edges[0].from='detail';
+  assert.equal(connectNodes(m,'b','a','left','right'),null);
+  assert(reconnectEdge(m,'ab','from','a','bottom'));
+  assert.equal(m.edges[0].from,'detail');assert.equal(m.edges[0].selector,'#open');
+  m.edges[0].navigation=true;assert(connectNodes(m,'b','a','left','right'));
+});
 test('更新一条连线时保留 SVG 和其他路径对象，移除连线只移除对应视图',()=>{
   let writes=0;const element=()=>({dataset:{},style:{},attrs:{},childNodes:[],classList:{add(){},remove(){},toggle(){}},setAttribute(k,v){this.attrs[k]=v;},append(...children){for(const child of children){this.childNodes.push(child);child.parent=this;}},replaceChildren(){this.childNodes=[];},remove(){this.parent.childNodes=this.parent.childNodes.filter(n=>n!==this);}});
   const svg=element();Object.defineProperty(svg,'innerHTML',{set(){writes++;svg.childNodes=[element()];}});
   const m=fixture();m.edges[0].label='';m.nodes.push(page('d',0,1400),page('e',1000,1400));m.edges.push({id:'de',from:'d',to:'e',fromSide:'right',toSide:'left'});
   const s={model:m,current:null,camera:{scale:1},cancelConnection:null,recycleOpen:false,linesHidden:false,moduleId:'flow',selected:null,readonly:true,lastLinesSignature:null,lineTextContext:null,renderSections(){},activeCanvasNodes:()=>m.nodes,overviewEdges,canvasNodeWidth,canvasNodeHeight,routeConnections,placeConnectionLabels,connectionDisplayPath,isBranch,
-    connectionKey:e=>[e.from,e.to,e.condition||e.label,e.fromSide,e.toSide].join('\0'),$:()=>svg,getComputedStyle:()=>({fontFamily:'sans-serif'}),document:{createElement:()=>({getContext:()=>({measureText:()=>({width:12})})}),createElementNS:element}};
+    connectionKey,$:()=>svg,getComputedStyle:()=>({fontFamily:'sans-serif'}),document:{createElement:()=>({getContext:()=>({measureText:()=>({width:12})})}),createElementNS:element}};
   vm.runInContext(source.slice(source.indexOf('function paintLines(){'),source.indexOf('function edgeGeometryGesture(')),vm.createContext(s));s.paintLines();
   const first=svg.yuanxingLayers.views.get('ab'),other=svg.yuanxingLayers.views.get('de'),original=other.path.attrs.d;
   m.nodes[0].y=100;s.paintLines();assert.equal(writes,1);assert.equal(svg.yuanxingLayers.views.get('ab').path,first.path);assert.equal(svg.yuanxingLayers.views.get('de').path,other.path);assert.equal(other.path.attrs.d,original);
@@ -164,7 +188,7 @@ test('画布连线不再显示「＋」分叉控件，改由卡片直接拖出�
   const element=()=>{const classes=new Set();return {dataset:{},style:{},attrs:{},childNodes:[],classList:{add:(...a)=>a.forEach(c=>{classes.add(c);created.push(c);}),remove:(...a)=>a.forEach(c=>classes.delete(c)),toggle:(c,f)=>f?classes.add(c):classes.delete(c),contains:c=>classes.has(c)},setAttribute(k,v){this.attrs[k]=v;},append(...children){for(const child of children){this.childNodes.push(child);child.parent=this;}},replaceChildren(){this.childNodes=[];},remove(){this.parent.childNodes=this.parent.childNodes.filter(n=>n!==this);}};};
   const svg=element();Object.defineProperty(svg,'innerHTML',{set(){svg.childNodes=[element()];}});
   const m=fixture();const s={model:m,current:null,camera:{scale:1},cancelConnection:null,recycleOpen:false,linesHidden:false,moduleId:'flow',selected:{type:'edge',id:'ab'},readonly:false,lastLinesSignature:null,lineTextContext:null,renderSections(){},activeCanvasNodes:()=>m.nodes,overviewEdges,canvasNodeWidth,canvasNodeHeight,routeConnections,placeConnectionLabels,connectionDisplayPath,isBranch,handleUnit:()=>1,positionArrow(){},positionEndpoint(){},positionBend(){},
-    connectionKey:e=>[e.from,e.to,e.condition||e.label,e.fromSide,e.toSide].join('\0'),$:()=>svg,getComputedStyle:()=>({fontFamily:'sans-serif'}),document:{createElement:()=>({getContext:()=>({measureText:()=>({width:12})})}),createElementNS:element}};
+    connectionKey,$:()=>svg,getComputedStyle:()=>({fontFamily:'sans-serif'}),document:{createElement:()=>({getContext:()=>({measureText:()=>({width:12})})}),createElementNS:element}};
   vm.runInContext(source.slice(source.indexOf('function paintLines(){'),source.indexOf('function edgeGeometryGesture(')),vm.createContext(s));s.paintLines();
   assert.equal(created.includes('edge-fork-control'),false);
 });
@@ -172,7 +196,7 @@ test('画布连线不再显示「＋」分叉控件，改由卡片直接拖出�
 test('拖动连线文字只沿连线轨迹滑动，不脱离到空白画布',()=>{
   const model=fixture();model.edges[0].labelPosition=[520,400];
   const listeners=new Map();
-  const state={model,requestAnimationFrame:()=>1,cancelAnimationFrame(){},draggingLabelEdge:null,readonly:false,spacePressed:false,selected:null,dirty:false,camera:{scale:1},activeCanvasGesture:null,history:new History(),clone,overviewEdges,activeCanvasNodes:()=>state.model.nodes,routeConnections,connectionPathSamples,connectionPathProject,connectionKey:e=>[e.from,e.to,e.condition||e.label,e.fromSide,e.toSide].join('\0'),canvasPoint:e=>[e.clientX,e.clientY],drawLines(){},drawAlignmentGuides(){},renderInspector(){},updateHistoryButtons(){},scheduleSave(){},document:{addEventListener(name,fn){listeners.set(name,fn);},removeEventListener(name,fn){if(listeners.get(name)===fn)listeners.delete(name);}}};
+  const state={model,requestAnimationFrame:()=>1,cancelAnimationFrame(){},draggingLabelEdge:null,readonly:false,spacePressed:false,selected:null,dirty:false,camera:{scale:1},activeCanvasGesture:null,history:new History(),clone,overviewEdges,activeCanvasNodes:()=>state.model.nodes,routeConnections,connectionPathSamples,connectionPathProject,connectionKey,canvasPoint:e=>[e.clientX,e.clientY],drawLines(){},drawAlignmentGuides(){},renderInspector(){},updateHistoryButtons(){},scheduleSave(){},document:{addEventListener(name,fn){listeners.set(name,fn);},removeEventListener(name,fn){if(listeners.get(name)===fn)listeners.delete(name);}}};
   vm.runInContext(source.slice(source.indexOf('function edgeGeometryGesture('),source.indexOf('function dragEdgeSegment(')),vm.createContext(state));
   state.dragEdgeLabel({button:0,clientX:700,clientY:145,preventDefault(){},stopPropagation(){}},'ab');
   listeners.get('pointermove')({clientX:550,clientY:500});
@@ -197,13 +221,32 @@ test('对齐飞书样式：外置悬停连接点、连线虚线/双向/无箭头
   const svg=element();Object.defineProperty(svg,'innerHTML',{set(){svg.childNodes=[element()];}});
   const m=fixture();m.edges[0].lineStyle='dashed';m.edges[0].arrow='both';m.nodes.push(page('d',500,-350),page('e',500,350));m.edges.push({id:'de',from:'d',to:'e',fromSide:'bottom',toSide:'top',arrow:'none'});
   const s={model:m,current:null,camera:{scale:1},cancelConnection:null,recycleOpen:false,linesHidden:false,moduleId:'flow',selected:null,readonly:true,lastLinesSignature:null,lineTextContext:null,renderSections(){},activeCanvasNodes:()=>m.nodes,overviewEdges,canvasNodeWidth,canvasNodeHeight,routeConnections,placeConnectionLabels,connectionDisplayPath,connectionCrossArcs,isBranch,
-    connectionKey:e=>[e.from,e.to,e.condition||e.label,e.fromSide,e.toSide,e.lineStyle||'solid',e.arrow||'end'].join('\0'),$:()=>svg,getComputedStyle:()=>({fontFamily:'sans-serif'}),document:{createElement:()=>({getContext:()=>({measureText:()=>({width:12})})}),createElementNS:element}};
+    connectionKey,$:()=>svg,getComputedStyle:()=>({fontFamily:'sans-serif'}),document:{createElement:()=>({getContext:()=>({measureText:()=>({width:12})})}),createElementNS:element}};
   vm.runInContext(source.slice(source.indexOf('function paintLines(){'),source.indexOf('function edgeGeometryGesture(')),vm.createContext(s));s.paintLines();
   const ab=svg.yuanxingLayers.views.get('ab').path,de=svg.yuanxingLayers.views.get('de').path;
   assert.equal(ab.classList.contains('dashed'),true);
   assert.equal(ab.attrs['marker-start'],'url(#arrow-start)');assert.equal(ab.attrs['marker-end'],'url(#arrow)');
   assert.equal(de.attrs['marker-start'],'none');assert.equal(de.attrs['marker-end'],'none');
   assert.match(de.attrs.d,/A6,6 0 0,[01]/);
+  const geometry=svg.yuanxingLayers.geometry;
+  s.selected={type:'node',id:'a'};s.paintLines();
+  assert.equal(svg.yuanxingLayers.geometry,geometry);
+  assert(ab.classList.contains('selected'));assert(de.classList.contains('muted'));
+  s.selected={type:'node',id:'c'};s.paintLines();
+  assert(!ab.classList.contains('selected'));assert(!de.classList.contains('muted'));
+  s.selected=null;s.paintLines();
+  delete m.edges[0].arrow;
+  m.edges.push({id:'ba',from:'b',to:'a',label:'返回',selector:'#back',fromSide:'bottom',toSide:'bottom'});
+  m.annotations.push({id:'tag',edge:'ab',text:'保留'});
+  const before=clone(m);
+  s.paintLines();assert.equal(svg.yuanxingLayers.views.size,2);assert.equal(ab.attrs['marker-start'],'url(#arrow-start)');
+  s.selected={type:'edge',id:'ba'};s.paintLines();
+  assert.equal(ab.dataset.edge,'ba');assert.equal(svg.yuanxingLayers.geometry.routes.get(connectionKey(m.edges[2])).edge.id,'ba');
+  assert.deepEqual(m,before);
+  Object.assign(s,{readonly:false,removeConnections,edit:fn=>fn(m)});svg.focus=()=>{};
+  vm.runInContext(source.slice(source.indexOf('function deleteSelectedConnection(){'),source.indexOf('function closeNotice(){')),s);
+  s.deleteSelectedConnection();assert.equal(m.edges.length,2);assert.deepEqual(m.edges[0],before.edges[0]);assert.deepEqual(m.annotations,before.annotations);
+
   const epCtx={camera:{scale:1}};
   vm.runInContext(source.slice(source.indexOf('function handleUnit('),source.indexOf('function canvasPoint(')),vm.createContext(epCtx));
   const hit=element(),dot=element(),h={dataset:{side:'right',x:'400',y:'145',branch:'false'},querySelector:sel=>sel==='.edge-endpoint-hit'?hit:dot};
@@ -225,12 +268,12 @@ test('精简右侧连线说明，移除绑定点击区域/左下角删线/整理
   const m={version:1,title:'t',modules:[{id:'flow',title:'flow'}],nodes:[{...page('list',0,0),title:'已有客户列表'},{...page('perm',800,0),title:'普通成员提示'},{...page('ok',800,500),title:'分配完成'},{id:'br',module:'flow',kind:'note',presentation:'branch',title:'',width:16,height:16,x:400,y:250,description:''}],edges:[{id:'e1',from:'list',to:'br',diagram:true,label:''},{id:'e2',from:'br',to:'perm',diagram:true,label:'分支1'},{id:'e3',from:'br',to:'ok',diagram:true,label:'分支2'}],annotations:[]};
   for(const [edgeId,expectedSummary] of [['e2','已有客户列表 <span aria-hidden="true">→</span> 普通成员提示'],['e1','已有客户列表 <span aria-hidden="true">→</span> 普通成员提示 / 分配完成']]){
     const pane=el('aside');
-    const state={model:clone(m),readonly:false,selected:{type:'edge',id:edgeId},moduleId:'flow',esc:v=>v||'',isBranch,node:id=>state.model.nodes.find(n=>n.id===id),
+    const state={model:clone(m),overviewEdges,connectionKey,readonly:false,selected:{type:'edge',id:edgeId},moduleId:'flow',esc:v=>v||'',isBranch,node:id=>state.model.nodes.find(n=>n.id===id),
       canvasText:()=>'',selectionTools(){},deleteIconButton:(title)=>({tag:'btn',title}),deleteSelectedConnection(){},pointExplanations(){},
       editInspectedValue(){},drawLines(){},sidebar(){},pasteTextAreaImages(){},document:{createElement:el,querySelector:()=>null},$:sel=>sel==='#inspector'?pane:el('div')};
     vm.runInContext(source.slice(source.indexOf('function field('),source.indexOf('function explanationText('))+source.slice(source.indexOf('function renderInspector(){'),source.indexOf('function deleteAnnotation(')),vm.createContext(state));
     state.renderInspector();
-    assert.ok(pane.html.includes(expectedSummary),expectedSummary);
+    assert.ok(pane.html.includes(expectedSummary),expectedSummary);assert.match(pane.html,/画布示意，不触发页面跳转/);
     const labels=pane.children.filter(c=>c.tag==='label').map(c=>c.textContent);
     assert.deepEqual(labels,['操作名称','说明正文']);
     const buttons=pane.children.filter(c=>c.tag==='button').map(c=>c.textContent);
@@ -299,4 +342,54 @@ test('同帧的卡片拖动合并，分叉跟随，最后一个指针位置在�
   listeners.get('pointerup')(pointer('pointerup',41,43));
   assert.equal(start.x,41);assert.equal(start.y,43);assert.equal(frames.size,0);assert.equal(writes,2);assert.equal(saves,1);
   assert.equal(cards.get('fork').style.top,'543px');assert.equal(state.history.past.length,1);
+});
+
+test('点选起点和目标可跨指针完成，点空白和外部均取消，轻点改接端不改写',()=>{
+  for(const mode of ['click','empty','outside','endpoint']){
+    const {state:s,event,listeners}=controllerFixture(),before=clone(s.model),a=s.model.nodes[0];
+    const edit=mode==='endpoint',x=edit?1000:400;
+    s.dragConnection(event('pointerdown',x,145),a,'right',edit?s.model.edges[0]:null);
+    listeners.get('pointerup')(event('pointerup',x,145));
+    if(!edit){
+      assert.equal(typeof s.cancelConnection,'function');
+      listeners.get('pointerdown')(event('pointerdown',mode==='empty'?600:1200,845,{pointerId:7,...(mode==='outside'?{target:{closest:()=>null}}:{})}));
+    }
+    if(mode==='click'){assert.equal(s.writes,1);assert.equal(s.model.edges.at(-1).to,'c');assert.deepEqual(s.undo[0],before);}
+    else{assert.equal(s.writes,0);assert.deepEqual(s.model,before);}
+    assert.equal(s.cancelConnection,null);assert.equal(listeners.size,0);
+  }
+});
+
+test('小幅错位吸附成直线，Alt 可自由落点，端口附近小幅抖动仍保留吸附',()=>{
+  for(const scale of [.5,1,2]){
+    const {state:s,event,listeners}=controllerFixture();
+    s.camera.scale=scale;s.model.edges=[];s.model.nodes[1].y=8/scale;
+    s.dragConnection(event('pointerdown',400,145),s.model.nodes[0],'right');
+    listeners.get('pointerup')(event('pointerup',1100,145));
+    const line=routeConnections(s.model.nodes,s.model.edges)[0];
+    assert.equal(line.route.points.length,2);assert.equal(line.end[1],145);
+  }
+  const {state:s,event,listeners}=controllerFixture();s.model.edges=[];
+  s.dragConnection(event('pointerdown',400,145),s.model.nodes[0],'right');
+  listeners.get('pointerup')(event('pointerup',1000,150,{altKey:true}));
+  assert.equal(s.model.edges[0].toAnchor[1],150/290);
+  const b=s.model.nodes[1],previous=connectionTarget([b],[1000,145],{tolerance:14});
+  assert.equal(connectionTarget([b],[1000,163],{tolerance:14,previous}).snapped,'magnet');
+  assert.equal(connectionTarget([b],[1000,170],{tolerance:14,previous}).snapped,'contour');
+});
+
+test('拖到边缘持续平移，离开视口或取消释放动画帧，点选模式不平移',()=>{
+  const {state:s,event,listeners,viewport,frames}=controllerFixture();
+  viewport.getBoundingClientRect=()=>({left:0,right:800,top:0,bottom:600});
+  Object.assign(s.camera,{x:0,y:0});s.pauseCanvasHeavyWork=()=>{};s.transform=()=>{};
+  const tick=time=>{const [[key,fn]]=[...frames];frames.delete(key);fn(time);};
+  const begin=()=>s.dragConnection(event('pointerdown',400,145),s.model.nodes[0],'right');
+  begin();listeners.get('pointermove')(event('pointermove',798,145));tick(16);
+  const first=s.camera.x;assert(first<0);tick(32);assert(s.camera.x<first);
+  listeners.get('pointermove')(event('pointermove',802,145));tick(48);assert.equal(frames.size,0);
+  listeners.get('pointermove')(event('pointermove',5,145));tick(64);s.cancelConnection();
+  assert.equal(frames.size,0);assert.equal(s.writes,0);
+  begin();listeners.get('pointerup')(event('pointerup',400,145));
+  const x=s.camera.x;listeners.get('pointermove')(event('pointermove',799,145));tick(80);
+  assert.equal(s.camera.x,x);assert.equal(frames.size,0);s.cancelConnection();
 });

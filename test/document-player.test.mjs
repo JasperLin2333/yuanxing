@@ -273,3 +273,85 @@ test('嵌入画布工具以图标按拖动、缩放、适应和刷新排列',t=>
   for(const button of controls.filter(item=>item.tagName==='BUTTON'))assert.match(button.innerHTML,/<svg/);
   controls[0].onclick();assert.equal(controls[0].attrs['aria-pressed'],'true');
 });
+
+test('选择组件优先识别弹窗本体，忽略整屏遮罩并保留子控件',async()=>{
+  const {inspectDocumentComponents}=await import('../runtime/document.mjs');
+  const win={innerWidth:1280,innerHeight:800,CSS:{escape:v=>v},getComputedStyle:()=>({visibility:'visible',opacity:'1'})};
+  const element=(id,tagName,w,h,parentElement,modal)=>({
+    id,tagName,parentElement,classList:[],textContent:id,closest:()=>null,
+    matches:()=>!!modal,getAttribute:()=>null,querySelector:()=>null,
+    getBoundingClientRect:()=>({left:0,top:0,width:w,height:h,bottom:h,right:w})
+  });
+  const mask=element('mask','DIV',1280,800,null,true),panel=element('modal-body','SECTION',450,360,mask,true);
+  const btn=element('save','BUTTON',60,28,panel,false),items=[mask,panel,btn];
+  const doc={defaultView:win,elementFromPoint:()=>btn,getElementById:()=>null,
+    querySelectorAll:q=>q.startsWith('#')?items.filter(item=>q==='#'+item.id):[mask,panel],
+    querySelector:q=>items.find(item=>q==='#'+item.id)};
+  const choices=inspectDocumentComponents(doc,{x:20,y:10});
+  assert.equal(choices.find(c=>c.modal).selector,'#modal-body');
+  assert.equal(choices[0].selector,'#save');
+  assert.equal(choices.length,2);
+  assert.deepEqual(inspectDocumentComponents(doc).map(c=>c.selector),['#modal-body']);
+});
+
+test('短说明收紧并排局部预览，保留手调高度和完整内容',()=>{
+  const node={width:1280,height:800},rect=[25,90,440,450];
+  const normal=documentPrototypeLayout(node,650,rect);
+  const compact=documentPrototypeLayout(node,650,rect,undefined,{copyHeight:170});
+  assert(compact.height<normal.height-90);
+  assert(compact.scale>=.75&&compact.scale*compact.contentHeight<=compact.height-52+.001);
+  assert.deepEqual(documentPrototypeLayout(node,650,rect,undefined,{copyHeight:830}),normal);
+  assert.equal(documentPrototypeLayout(node,650,rect,500,{copyHeight:170}).height,500);
+  assert.deepEqual(documentPrototypeLayout(node,650,rect,undefined,{copyHeight:170,frameScale:.8}),documentPrototypeLayout(node,650,rect,undefined,{frameScale:.8}));
+});
+
+test('局部预览按滚动区和页面可见范围适配，长列表不挤压正文',()=>{
+  const win={innerWidth:1280,innerHeight:800,getComputedStyle:t=>t.style,addEventListener(){}};
+  const outer={style:{overflowY:'auto',overflowX:'hidden'},clientTop:1,clientLeft:1,clientWidth:882,clientHeight:500,
+    getBoundingClientRect:()=>({left:200,top:360,width:884,height:502})};
+  const target={ownerDocument:{defaultView:win},parentElement:outer,style:{},getBoundingClientRect:()=>({left:160,top:240,width:960,height:2600,right:1120,bottom:2840})};
+  const source=prototypeDocument('<body></body>',{annotations:[],edges:[],focusSelector:'.list',context:{},width:1280,height:800});
+  const results=[],listeners={};
+  vm.runInNewContext(source.match(/<script>([\s\S]*?)<\/script>/)[1],{window:win,parent:{postMessage:m=>{if(m.type==='component-bounds')results.push(m);}},
+    document:{querySelectorAll:()=>[],querySelector:()=>target,addEventListener:(k,f)=>listeners[k]=f}});
+  const visible=Array.from(results.at(-1).rect);
+  assert.deepEqual(visible,[201,361,882,439]);
+  const layout=documentPrototypeLayout({},726,visible);
+  assert(layout.scale>.75);
+  assert(Math.abs(layout.height-52-layout.scale*layout.contentHeight)<.01);
+  outer.getBoundingClientRect=()=>({left:200,top:801,width:884,height:502});
+  listeners.scroll();assert.equal(results.at(-1).missing,true);
+});
+
+test('隔离预览按组件范围裁切，失效不露出整页，再次显示恢复交互',t=>{
+  const env=environment(t),viewport=env.viewport(),m=model();
+  const mounted=mountDocumentPrototype({model:()=>m,bundle:()=>({resources:{one:'<section id="dialog">弹窗</section>'}})},m.nodes[0],viewport,{selector:'#dialog'});
+  env.cleanup(()=>mounted.dispose());
+  const stage=viewport.firstElementChild,frame=frameOf(viewport),token=frame.srcdoc.match(/"token":"([^"]+)"/)[1];
+  assert.equal(stage.style.visibility,'hidden');
+  const send=rect=>env.message({source:frame.contentWindow,data:{yuanxing:token,type:'component-bounds',rect}});
+  send([200,120,420,300]);assert.equal(stage.style.clipPath,'inset(12px)');
+  assert.equal(frame.style.left,'-188px');assert.equal(frame.style.top,'-108px');
+  assert.equal(stage.style.visibility,'');assert.equal(stage.style.width,'444px');
+  send([0,0,0,0]);mounted.fit();assert.equal(stage.style.visibility,'hidden');
+  send([200,120,420,350]);assert.equal(stage.style.visibility,'');assert.equal(stage.style.height,'374px');
+  assert.equal(frameOf(viewport),frame);
+});
+
+test('隔离页面选区探测使用独立令牌并拒绝其他来源',async t=>{
+  const {inspectDocumentComponents}=await import('../runtime/document.mjs');
+  const env=environment(t),viewport=env.viewport(),m=model(),received=[];
+  const mounted=mountDocumentPrototype({model:()=>m,bundle:()=>({resources:{one:'<html><head></head><main>内容</main></html>'}}),
+    inspect:inspectDocumentComponents,onComponents:(items,q)=>received.push([items,q])},m.nodes[0],viewport,{});
+  env.cleanup(()=>mounted.dispose());
+  const frame=frameOf(viewport),token=frame.srcdoc.match(/"token":"([^"]+)"/)[1],sent=[];
+  const script=[...frame.srcdoc.matchAll(/<script>([\s\S]*?)<\/script>/g)].at(-1)[1];
+  const parent={postMessage:data=>sent.push(data)},win={CSS:{escape:v=>v}};let receive;
+  win.addEventListener=(name,fn)=>{receive=fn;};
+  vm.runInNewContext(script,{window:win,parent,document:{defaultView:win,querySelectorAll:()=>[]}});
+  const data={yuanxing:token,type:'inspect-components',query:{id:5}};
+  receive({data,source:{}});receive({data:{...data,yuanxing:'bad'},source:parent});
+  assert.equal(sent.length,0);receive({data,source:parent});assert.equal(sent.length,1);
+  env.message({source:{},data:sent[0]});assert.equal(received.length,0);
+  env.message({source:frame.contentWindow,data:sent[0]});assert.equal(received[0][1].id,5);
+});

@@ -7,7 +7,7 @@ import {Readable} from 'node:stream';
 import {createEditorImageCache} from '../runtime/editor-transfer.mjs';
 import {gunzipSync} from 'node:zlib';
 import {decodeExportArtifact} from '../runtime/export-data.mjs';
-import {offlineExportHTML} from '../runtime/core.mjs';
+import {isDeletedNode,offlineExportHTML} from '../runtime/core.mjs';
 import vm from 'node:vm';
 import {clone,validate,exportSubset,exportIssues,moduleNodes,orderedModuleNodes,canvasSections,overviewEdges,removeConnections,removeNodes,compactCanvas,reconnectEdge,createLineBranch,lineBranchSplit,connectNodes,snapNodePosition,nodesInRect,canvasSelection,snapNodeGroup,moveCanvasNodes,routeConnections,placeConnectionLabels,connectionDirections,adaptCanvasLayout,isBranch,canvasNodeWidth,canvasNodeHeight,autoLayout,History,markdown,expandHTML,descriptionImagePaths,readDescription,eligibleEdges,nextContext,connectionPoint,connectionPath,connectionRoute,restoreView} from '../runtime/core.mjs';
 import {createStore,createHandler,standalone,safePath} from '../runtime/server.mjs';
@@ -59,7 +59,7 @@ test('剪切和粘贴只移除或新增对应卡片，已有 iframe DOM 保持�
 });
 async function sourceRefreshFixture(){
   const app=await fs.readFile(new URL('../runtime/app.mjs',import.meta.url),'utf8'),source=app.slice(app.indexOf('async function refreshSources(){'),app.indexOf('try{if(boot.bundle)'));let respond,started,requests=0,renders=0;const ready=new Promise(resolve=>started=resolve);
-  const state={editorImages:createEditorImageCache(),apiBase:"",readonly:false,dirty:false,saving:false,conflict:false,baseModel:fixture(),clone,loadedRuntimeVersion:"runtime-before",pendingRuntimeVersion:null,runtimeUpdateBlocked:()=>false,flushModelRender(){},reloadUpdatedWorkbench(){state.runtimeReloads=(state.runtimeReloads||0)+1;},sourceRefreshFlight:false,annotationEditorId:null,pendingImages:new Set(),activeCanvasGesture:null,cancelConnection:null,revision:'before',model:fixture(),bundle:{sourcesSignature:'before',images:{}},selected:null,current:null,positions:{},missing:new Set(),history:{rebase(){}},node:()=>null,renderAll:()=>renders++,canvas:()=>renders++,viewer:()=>renders++,renderInspector(){},document:{activeElement:null},fetch:url=>{if(url.endsWith('/status'))return Promise.resolve({ok:true,json:async()=>({revision:'external',sourceVersion:'external'})});requests++;return new Promise(resolve=>{respond=resolve;started();});}};
+  const state={isDeletedNode,recycleOpen:false,editorImages:createEditorImageCache(),apiBase:"",readonly:false,dirty:false,saving:false,conflict:false,baseModel:fixture(),clone,loadedRuntimeVersion:"runtime-before",pendingRuntimeVersion:null,runtimeUpdateBlocked:()=>false,flushModelRender(){},reloadUpdatedWorkbench(){state.runtimeReloads=(state.runtimeReloads||0)+1;},sourceRefreshFlight:false,annotationEditorId:null,pendingImages:new Set(),activeCanvasGesture:null,cancelConnection:null,revision:'before',model:fixture(),bundle:{sourcesSignature:'before',images:{}},selected:null,current:null,positions:{},missing:new Set(),history:{rebase(){}},node:()=>null,renderAll:()=>renders++,canvas:()=>renders++,viewer:()=>renders++,renderInspector(){},document:{activeElement:null},fetch:url=>{if(url.endsWith('/status'))return Promise.resolve({ok:true,json:async()=>({revision:'external',sourceVersion:'external'})});requests++;return new Promise(resolve=>{respond=resolve;started();});}};
   const context=vm.createContext(state);vm.runInContext(source+'globalThis.runRefresh=refreshSources;',context);
   return {context,ready,run:()=>context.runRefresh(),respond:value=>respond({ok:true,json:async()=>value}),requests:()=>requests,renders:()=>renders};
 }
@@ -107,7 +107,10 @@ test('源文档标题失效时提示旧内容，恢复后自动清除，不覆�
   endpoint='project';failure='需求正文标题重复：新章节';message.hidden=false;message.dataset.kind='save';await f.run();assert.equal(notices.length,1);assert.equal(message.dataset.kind,'save');
   message.hidden=true;await f.run();assert.equal(notices.length,2);assert.match(notices[1],/标题重复：新章节/);
   failure=null;endpoint='status';await f.run();assert.equal(message.hidden,true);assert.equal(f.context.bundle,before);
+  const recovered=f.context.fetch;
   f.context.fetch=async()=>{throw new TypeError('network unavailable');};await f.run();assert.equal(notices.length,2);
+  await f.run();await f.run();assert.equal(notices.length,3);assert.match(notices.at(-1),/本机服务.*重试/);
+  f.context.fetch=recovered;await f.run();assert.equal(message.hidden,true);
 });
 test('连线绘制同帧合并，相同几何不重建，隐藏连线时不计算路径',async()=>{
   const app=await fs.readFile(new URL('../runtime/app.mjs',import.meta.url),'utf8'),draw=app.slice(app.indexOf('function drawLines(){'),app.indexOf('function edgeGeometryGesture(')),sections=app.slice(app.indexOf('function renderSections(){'),app.indexOf('function highlightCards('));
@@ -544,3 +547,25 @@ test('分享排除回收站专属规则与图片，保留活动页面和文档�
   assert.deepEqual(bundle,before);
 });
 test('旧 manifest 的页面、逻辑和实际转移来源可导入',()=>temporary(async root=>{await fs.mkdir(path.join(root,'artifact/states'),{recursive:true});await fs.writeFile(path.join(root,'artifact/manifest.json'),JSON.stringify({requirements:[{id:'r',title:'旧页面',states:[{id:'a',html:'states/a.html',initial:true},{id:'b',html:'states/b.html'}],transitions:[{id:'T1',to:'b'}],logic:[{id:'L1',text:'旧规则'}]}]}));await fs.writeFile(path.join(root,'artifact/states/a.html'),'<button data-transition-id="T1">继续</button>');await fs.writeFile(path.join(root,'artifact/states/b.html'),'<p>结果</p>');const store=await createStore(root),bundle=await store.load();assert.equal(bundle.model.edges[0].from,'r:a');assert.equal(bundle.model.annotations[0].text,'旧规则');assert.equal(validate(bundle.model).length,0);}));
+
+test('演示时发现外部更新只提示一次，手动刷新前再核对未保存内容',async()=>{
+  const f=await sourceRefreshFixture(),s=f.context,notices=[];
+  let reloads=0;
+  Object.assign(s,{readonly:true,experience:true,saveView(){},location:{reload(){reloads++;}},documentView:{hasPendingChanges:()=>false},
+    $:()=>({hidden:true}),notice:(...args)=>notices.push(args)});
+  await f.run();await f.run();assert.equal(notices.length,1);assert.equal(f.requests(),0);assert.equal(reloads,0);
+  const refresh=notices[0][1][0][1];s.dirty=true;refresh();assert.equal(reloads,0);
+  s.dirty=false;refresh();assert.equal(reloads,1);
+});
+test('同名图片覆盖后详情采用最新资源，保留缩放与阅读位置，选中项不会丢失',async()=>{
+  const f=await sourceRefreshFixture(),s=f.context,n=s.model.nodes[0],viewport={scrollLeft:320,scrollTop:50};
+  Object.assign(n,{kind:'image',path:'assets/photo.png'});
+  Object.assign(s,{current:n.id,selected:{type:'node',id:n.id},documentMode:false,pageScale:1.8,node:id=>s.model.nodes.find(v=>v.id===id),
+    canvasPreviewSignature,$:()=>viewport,viewer(){viewport.scrollTop=0;s.pageScale=1;},zoom:f=>s.pageScale*=f});
+  s.bundle.images[n.path]='old';
+  const flight=f.run();await f.ready;
+  f.respond({revision:'before',sourceVersion:'v2',sourcesSignature:'new',images:{},resources:{[n.id]:'new'}});
+  await flight;assert.equal(s.bundle.images[n.path],'new');assert.equal(s.pageScale,1.8);assert.equal(viewport.scrollTop,50);
+  s.fetch=async url=>({ok:true,json:async()=>({revision:'external',sourceVersion:'v3',model:fixture()})});
+  await f.run();assert.equal(s.selected.id,n.id);
+});

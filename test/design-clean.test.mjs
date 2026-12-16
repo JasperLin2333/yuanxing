@@ -89,6 +89,7 @@ test('清洗社区 JSON Exporter 导出：大幅降噪、保留完整文案并�
   assert(cli.stdout.includes('同屏重复文案线索'));
   assert(cli.stdout.includes('游离小帧'));
   assert(cli.stdout.includes('相邻屏文案变化'));
+  assert(cli.stdout.includes('[接下来]'));
 });
 
 test('清洗 Figma REST/Plugin 节点树：识别显式隐藏层、组件变体与 Prototype 跳转连线',()=>{

@@ -11,7 +11,7 @@ import {createStore,standalone,createHandler,safePath} from '../runtime/server.m
 import {validate,exportSubset,removeNodes,eligibleEdges,initialNodeContext,History,clone} from '../runtime/core.mjs';
 import {flowEntries,cleanContext,prototypeDocument,thumbnailHTML,pageBridge} from '../runtime/player.mjs';
 import {inlineHTML} from '../runtime/resources.mjs';
-import {run} from '../scripts/yuanxing.mjs';
+import {run,formatExportSummary,checkConnections} from '../scripts/yuanxing.mjs';
 
 const root=fileURLToPath(new URL('../',import.meta.url));
 async function temporary(t){const dir=await fs.mkdtemp(path.join(os.tmpdir(),'yuanxing-'));t.after(()=>fs.rm(dir,{recursive:true,force:true}));return dir;}
@@ -33,6 +33,8 @@ test('从同一来源导出三种离线单文件，所有可执行脚本都能�
     assert(!/<script\b[^>]*\bsrc=|<link\b[^>]*href="\//i.test(html));
     const scripts=[...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)].filter(m=>!m[1].includes('text/plain')&&!m[1].includes('application/json'));
     assert.equal(scripts.length,3);
+    assert(!html.includes('/api/project/events'));assert(!html.includes('startSourceSync'));
+    assert.match(html,/const connectionKey\s*=/);
     for(const [,attrs,source] of scripts){const result=spawnSync(process.execPath,['--check',...(attrs.includes('module')?['--input-type=module']:[])],{input:source,encoding:'utf8'});assert.equal(result.status,0,result.stderr);}
     assert(html.includes(`"view":"${view}"`));assert(html.includes('普通成员访问'));assert(html.includes('Copyright (c) 2023 Arjun Barrett'));assert(!html.includes('GNU LESSER GENERAL PUBLIC LICENSE'));assert(!html.includes('Apache License'));assert(!html.includes('data-action="export-lossless"'));
   }
@@ -83,6 +85,17 @@ test('CLI 从空目录建项目、导入现有 HTML、连接并导出，保护�
   assert.equal(await fs.readFile(input,'utf8'),original);assert((await fs.readFile(path.join(project,'dist/prototype.html'),'utf8')).includes('保留本地脚本'));
   await assert.rejects(run(['init',project]),/已存在/);await assert.rejects(run(['export','--root',project,'--view','prototype']),/已存在/);
   await assert.rejects(run(['connect','--root',project,'--from','first','--to','second']),/可操作跳转/);
+  await assert.rejects(run(['connect','--root',project,'--from','second','--to','first','--diagram']),/已有连线/);
+  await assert.rejects(run(['connect','--root',project,'--from','first','--to','second','--selector','#go']),/相同操作/);
+  await assert.rejects(run(['connect','--root',project,'--from','first','--to','second','--diagram','--selector','#go']),/不能同时/);
+  await run(['connect','--root',project,'--from','second','--to','first','--selector','#back','--navigation']);
+  const [result]=await run(['check','--root',project,'--connections','--json']);
+  assert.equal(result.visible,1);assert.deepEqual(result.issues,[]);
+  const stored=JSON.parse(await fs.readFile(path.join(project,'artifact/workbench.json'),'utf8'));
+  assert.equal(stored.edges[1].navigation,true);
+  await run(['add','--root',project,'--source',input,'--id','third']);
+  await assert.rejects(run(['connect','--root',project,'--from','first','--to','third','--diagram']),/--label/);
+  await run(['connect','--root',project,'--from','first','--to','third','--diagram','--label','审批拒绝']);
 });
 
 test('CLI 导出解析父目录链接，已有原型与尚不存在的后代目录均受保护',async t=>{
@@ -95,6 +108,15 @@ test('CLI 导出解析父目录链接，已有原型与尚不存在的后代目�
   assert.equal(await fs.readFile(path.join(artifact,'pages/first.html'),'utf8'),original);assert.equal(await fs.readFile(modelFile,'utf8'),before);
   await assert.rejects(fs.lstat(path.join(artifact,'new')),{code:'ENOENT'});
   const output=path.join(dir,'delivery/new/share.html');await run(['export','--root',project,'--out',output]);assert((await fs.stat(output)).size>1000);
+});
+
+test('导出回显标明画质模式，并在接近或超过 50 MB 时提示风险',()=>{
+  const normal=formatExportSummary('/tmp/a.html',1_200_000,{});
+  assert(normal.includes('轻量'));assert(!normal.includes('[注意]'));
+  const near=formatExportSummary('/tmp/b.html',46_000_000,{lossless:true});
+  assert(near.includes('原画质'));assert(near.includes('[注意]'));assert(near.includes('接近 50 MB'));
+  const over=formatExportSummary('/tmp/c.html',50_000_000,{legacy:true});
+  assert(over.includes('兼容旧版'));assert(over.includes('[注意]'));assert(over.includes('50,000,000'));
 });
 
 test('CLI 新增 HTML 和图片拒绝目录链接越界，外部文件与编排保持不变',async t=>{
@@ -162,4 +184,33 @@ test('条件不匹配的流程边不拦截本地关闭操作，条件匹配后�
   let stopped=0;f.listeners.click({target:close,preventDefault(){},stopImmediatePropagation(){stopped++;}});assert.equal(panel.hidden,true);assert.equal(stopped,0);assert(!f.messages.some(message=>message.type==='follow'));
   panel.hidden=false;role.value='member';f.listeners.input();f.listeners.click({target:close,preventDefault(){},stopImmediatePropagation(){stopped++;}});
   assert.equal(panel.hidden,false);assert.equal(stopped,1);assert.equal(f.messages.find(message=>message.type==='follow').ids[0],'member-close');
+});
+
+test('详情页桥只上报编辑状态，预填项不阻止刷新，未提交输入在失焦后仍受保护',()=>{
+  const events={},messages=[],selector='input:not([type="hidden"]),textarea,select,[contenteditable="true"]';
+  const input={value:'预填',isConnected:true,matches:s=>s===selector,closest:()=>input};
+  const document={body:{},activeElement:null,querySelector:()=>null,querySelectorAll:s=>s===selector?[input]:[],
+    addEventListener(name,fn){(events[name]??=[]).push(fn);}};
+  const emit=name=>events[name].forEach(fn=>fn({target:input}));
+  const ctx=vm.createContext({document,queueMicrotask:fn=>fn(),window:{addEventListener(){}},parent:{postMessage:msg=>messages.push(msg)}});
+  vm.runInContext('('+pageBridge.toString()+')({trackEditing:true,token:"frame",context:{},edges:[],annotations:[]})',ctx);
+  document.activeElement=input;emit('focusin');input.value='草稿';emit('input');document.activeElement=null;emit('focusout');
+  assert.deepEqual(messages.filter(m=>m.type==='editing').map(m=>m.busy),[false,true]);
+  input.value='预填';emit('input');
+  assert.deepEqual(messages.filter(m=>m.type==='editing').map(m=>m.busy),[false,true,false]);
+  assert(!JSON.stringify(messages).includes('草稿'));
+});
+
+test('画布检查只读核对可见关系，区分别名、普通导航、控件与说明缺口',async()=>{
+  const nodes=[['a',0,400],['b',1200,400],['c',600,0],['d',600,800]].map(([id,x,y])=>({id,x,y,title:id,module:'m',kind:'note'}));
+  nodes.push({...nodes[0],id:'alias',overviewAlias:'a',overview:false});
+  const edges=[{id:'one',from:'a',to:'b',diagram:true},{id:'two',from:'c',to:'d',selector:'#submit'},
+    {id:'again',from:'alias',to:'b',selector:'#go'},{id:'back',from:'d',to:'c',navigation:true,label:'返回'}];
+  const model={modules:[{id:'m',title:'示例'}],nodes,edges,annotations:[]},before=clone(model);
+  const [r]=await checkConnections(model,'m');
+  assert.equal(r.visible,2);assert.equal(r.crossings,1);assert.equal(r.overlaps,0);
+  assert(r.issues.some(i=>i.reason.includes('说明')&&i.edges.includes('one')));
+  assert(r.issues.some(i=>i.reason.includes('重复')&&i.edges.includes('again')));
+  assert(!r.issues.some(i=>i.edges.includes('back')));assert.deepEqual(model,before);
+  await assert.rejects(checkConnections(model,'absent'),/模块不存在/);
 });

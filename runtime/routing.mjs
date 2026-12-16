@@ -1,6 +1,3 @@
-import './libavoid.min.js';
-import './libavoid-routing.js';
-
 // 只计算路径。页面、控件绑定、手动折线和批注均不写回。
 export const canvasCardSize={width:400,height:290,header:40};
 export const mobileCardSize={width:240,height:560,header:40};
@@ -339,7 +336,119 @@ function routingAuto(line,vertices,fallbackRoute){
   return routingFeishuOrthogonal(line.start,line.end,line.fromSide,line.toSide,fromB,toB,others,line.from.presentation==='branch'||line.to.presentation==='branch');
 }
 
-export function solveConnections(nodes,lines,{scope,manualRoute,fallbackRoute}={}){
+// 同一画布的折线共用通道。分叉的短公共段允许保留，长距离叠线和交叉优先让行。
+export function routingSegments(points){
+  const result=[];
+  for(let i=1;i<points.length;i++){
+    const a=points[i-1],b=points[i],axis=a[1]===b[1]?0:1;
+    if(a[1-axis]!==b[1-axis]||a[axis]===b[axis])continue;
+    result.push({axis,k:a[1-axis],lo:Math.min(a[axis],b[axis]),hi:Math.max(a[axis],b[axis])});
+  }
+  return result;
+}
+export function routingConflict(a,b){
+  if(a.axis===b.axis){
+    const length=Math.min(a.hi,b.hi)-Math.max(a.lo,b.lo);
+    return Math.abs(a.k-b.k)<.01&&length>2?length:0;
+  }
+  return a.lo<b.k&&b.k<a.hi&&b.lo<a.k&&a.k<b.hi?-1:0;
+}
+function routingCoordinate(lines,vertices,pointAt,existing){
+  const occupied=[],seen=new Set(),ports=new Set();
+  const register=line=>{
+    const key=JSON.stringify([line.from.id,line.to.id].sort());
+    if(seen.has(key))return;
+    seen.add(key);
+    ports.add(line.start.join(','));ports.add(line.end.join(','));
+    for(const seg of routingSegments(line.route.points))occupied.push({...seg,key});
+  };
+  for(const line of existing)register(line);
+  // 手调路径和直达线先占位。其余自动线按编排顺序处理。
+  const fixed=line=>line.route.manual||line.route.points.length===2&&!line.route.overlaps||['curve','straight'].includes(line.edge.lineType);
+  for(const line of lines)if(fixed(line))register(line);
+  for(const line of lines){
+    if(fixed(line))continue;
+    const key=JSON.stringify([line.from.id,line.to.id].sort());
+    const base=line.route.points;
+    // 在当前路径和端点附近探测，避免每个候选都扫描整张画布。
+    const x=base.map(p=>p[0]),y=base.map(p=>p[1]);
+    for(const node of [line.from,line.to]){
+      const size=node.presentation==='branch'?{width:16,height:16}:nodeCardSize(node);
+      x.push(node.x,node.x+size.width);y.push(node.y,node.y+size.height);
+    }
+    const lo=[Math.min(...x)-64,Math.min(...y)-64],hi=[Math.max(...x)+64,Math.max(...y)+64];
+    const nearby=occupied.filter(s=>s.key!==key&&s.hi>=lo[s.axis]&&s.lo<=hi[s.axis]&&s.k>=lo[1-s.axis]&&s.k<=hi[1-s.axis]);
+    const score=points=>{
+      let cost=(points.length-2)*96,penalty=0;
+      for(const segment of routingSegments(points)){
+        cost+=segment.hi-segment.lo;
+        const local=segment.lo>=lo[segment.axis]+14&&segment.hi<=hi[segment.axis]-14&&
+          segment.k>=lo[1-segment.axis]+14&&segment.k<=hi[1-segment.axis]-14;
+        for(const other of local?nearby:occupied){
+          if(other.key===key)continue;
+          const conflict=routingConflict(segment,other);
+          if(conflict<0)penalty+=440;
+          else if(conflict>0)penalty+=Math.min(380,Math.max(60,conflict)*2+20);
+          else if(segment.axis===other.axis&&Math.abs(segment.k-other.k)<14&&
+            Math.min(segment.hi,other.hi)-Math.max(segment.lo,other.lo)>8)penalty+=240;
+        }
+      }
+      return {cost:cost+penalty,penalty};
+    };
+    const initial=score(base);
+    let best=line.route.overlaps?Infinity:initial.cost,choice=null;
+    const consider=(points,fromSide=line.fromSide,toSide=line.toSide)=>{
+      const pts=routingCompact(points);
+      if(!validConnectionShape(pts,fromSide,toSide)||pts.length>2&&pts.some((p,i)=>i&&Math.abs(p[0]-pts[i-1][0])+Math.abs(p[1]-pts[i-1][1])<16))return;
+      const {cost,penalty}=score(pts);
+      if(penalty>initial.penalty&&!line.route.overlaps)return;
+      if(cost>=best-.01||pts.slice(1).some((p,i)=>vertices.some(v=>routingHits(pts[i],p,v))))return;
+      // 避免新路径紧贴无关页面，造成箭头指向错误页面的错觉。
+      if(pts.slice(1).some((p,i)=>vertices.some(v=>v.id!==line.from.id&&v.id!==line.to.id&&
+        routingHits(pts[i],p,{x:v.x-10,y:v.y-10,w:v.w+20,h:v.h+20}))))return;
+      best=cost;choice={start:pts[0],end:pts.at(-1),fromSide,toSide,route:routingResult(pts,'feishu')};
+    };
+    if(initial.penalty||line.route.overlaps){
+      // 平移中间段，不改两端。优先选就近的平行通道，也试走邻线两端的外侧。
+      for(let i=1;i<base.length-2;i++){
+        const a=base[i],b=base[i+1],axis=a[0]===b[0]?0:1;
+        const offsets=new Set([-24,24,-48,48]);
+        for(const other of nearby){
+          if(other.axis!==axis||other.lo>=a[axis]||other.hi<=a[axis]||
+            other.k<Math.min(a[1-axis],b[1-axis])||other.k>Math.max(a[1-axis],b[1-axis]))continue;
+          offsets.add(other.lo-a[axis]-20);offsets.add(other.hi-a[axis]+20);
+        }
+        for(const offset of offsets){
+          const pa=[...a],pb=[...b];pa[axis]+=offset;pb[axis]+=offset;
+          if(Math.abs(pa[axis]-base[i-1][axis])<16||Math.abs(pb[axis]-base[i+2][axis])<16)continue;
+          consider([...base.slice(0,i),pa,pb,...base.slice(i+2)]);
+        }
+      }
+    }
+    // 只对没有指定方向的端点尝试换边。直接尝试直达、L 和 Z，避免重复启动网格搜索。
+    if(pointAt&&(initial.penalty||base.length>=4||line.route.overlaps)){
+      const sides=end=>line.edge[end+'Side']||line.edge[end+'Anchor']||line[end].presentation==='branch'?
+        [line[end+'Side']]:Object.keys(routingVectors);
+      for(const f of sides('from'))for(const t of sides('to')){
+        if(f===line.fromSide&&t===line.toSide)continue;
+        const a=pointAt(line.from,f,line.edge.fromAnchor),b=pointAt(line.to,t,line.edge.toAnchor);
+        if(f!==line.fromSide&&ports.has(a.join(','))||t!==line.toSide&&ports.has(b.join(',')))continue;
+        const u=routingVectors[f],v=routingVectors[t];
+        if(u[0]*v[0]+u[1]*v[1]===0){
+          consider([a,u[0]?[b[0],a[1]]:[a[0],b[1]],b],f,t);
+        }else{
+          const axis=u[0]?0:1;
+          const k=u[axis]===v[axis]?(u[axis]>0?Math.max:Math.min)(a[axis],b[axis])+u[axis]*36:(a[axis]+b[axis])/2;
+          const p=[...a],q=[...b];p[axis]=q[axis]=k;consider([a,p,q,b],f,t);
+        }
+      }
+    }
+    if(choice)Object.assign(line,choice);
+    register(line);
+  }
+}
+
+export function solveConnections(nodes,lines,{scope,manualRoute,fallbackRoute,pointAt,existing=[]}={}){
   const vertices=nodes.filter(n=>n.presentation!=='branch').map(n=>({id:n.id,x:n.x,y:n.y,w:nodeCardSize(n).width,h:nodeCardSize(n).height}));
   const key=scope||nodes.map(n=>n.id).sort().join('|'),previous=routingSessions.get(key),routes=new Map(),signatures=new Map();
   const bounds=new Map(vertices.map(v=>[v.id,v]));
@@ -367,6 +476,8 @@ export function solveConnections(nodes,lines,{scope,manualRoute,fallbackRoute}={
     }
     routes.set(line.edge.id,line.route);
   }
+  // 缓存只存单线避障结果，避免邻线移开后沿用已失效的让行路径。
+  if(!fallbackRoute)routingCoordinate(lines,vertices,pointAt,existing);
   routingSessions.set(key,{routes,signatures,bounds});
   if(routingSessions.size>32)routingSessions.delete(routingSessions.keys().next().value);
   return lines;

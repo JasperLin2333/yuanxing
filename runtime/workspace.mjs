@@ -63,14 +63,23 @@ export async function registerProject(file,{id,title,root,builder,validator,exte
 }
 
 export function createWorkspaceHandler(file,token,{project}={}){
-  const stores=new Map();
+  const stores=new Map(),handlers=new Map();
+  let cachedStat=null,cachedConfig=null;
+  const resolvedFile=path.resolve(file);
+  async function loadWorkspaceCached(){
+    const stat=await fs.lstat(resolvedFile,{bigint:true});
+    const sig=`${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+    if(sig===cachedStat&&cachedConfig)return cachedConfig;
+    const config=await readWorkspace(resolvedFile);
+    cachedStat=sig;cachedConfig=config;return config;
+  }
+  const identity=launchIdentity({workspace:file}),cookieName='yuanxing-last-'+identity.slice(0,12);
   return async(req,res)=>{
     const send=(status,data)=>{res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store'});res.end(JSON.stringify(data));};
     try{
       if(!/^(127\.0\.0\.1|localhost)(:\d+)?$/.test(req.headers.host||''))return send(403,{error:'仅允许本机访问'});
-      const config=await readWorkspace(file),url=new URL(req.url,'http://localhost');
+      const config=await loadWorkspaceCached(),url=new URL(req.url,'http://localhost');
       const projects=config.projects.map(({id,title})=>({id,title:title||id,url:`/p/${id}/`}));
-      const identity=launchIdentity({workspace:file}),cookieName='yuanxing-last-'+identity.slice(0,12);
       if(req.method==='GET'&&url.pathname==='/api/launcher')return send(200,{app:'yuanxing',identity,projects});
       if(req.method==='GET'&&url.pathname==='/api/projects')return send(200,{projects});
       if(req.method==='GET'&&url.pathname==='/'){
@@ -83,8 +92,11 @@ export function createWorkspaceHandler(file,token,{project}={}){
       if(req.method==='GET'&&!match[2])res.setHeader?.('Set-Cookie',`${cookieName}=${item.id}; Path=/; Max-Age=31536000; SameSite=Lax; HttpOnly`);
       const key=JSON.stringify(item);if(!stores.has(key))stores.set(key,createStore(item.root,item));
       const store=await stores.get(key),basePath=`/p/${item.id}`;
+      const handlerKey=key+'\0'+JSON.stringify(projects);
+      let handler=handlers.get(handlerKey);
+      if(!handler){handler=createHandler(store,token,{basePath,projectId:item.id,projects});if(handlers.size>32)handlers.clear();handlers.set(handlerKey,handler);}
       req.url='/'+match[2]+url.search;
-      return createHandler(store,token,{basePath,projectId:item.id,projects})(req,res);
+      return handler(req,res);
     }catch(error){send(error.status||400,{error:error.message});}
   };
 }

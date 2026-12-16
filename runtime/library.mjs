@@ -54,7 +54,7 @@ export function createLibrary({getModel,getModule,getCurrent,getSelected,getRecy
   const moduleTitle=id=>model().modules.find(m=>m.id===id)?.title||'未归属模块';
   const selectedIds=()=>{const selection=getSelected?.();return selection?.type==='nodes'?selection.ids:selection?.type==='node'?[selection.id]:[];};
   function pageRow(n){
-    const row=libraryElement('div','library-page'),main=libraryButton(undefined,()=>locateNode?.(n.id),'library-page-main');main.title=`定位「${n.title||'未命名页面'}」`;
+    const row=libraryElement('div','library-page'),main=libraryButton(undefined,()=>locateNode?.(n.id),'library-page-main');row.dataset.node=n.id;main.title=`定位「${n.title||'未命名页面'}」`;
     const title=libraryElement('span','library-page-title',n.title||'未命名页面');main.append(title);
     const metadata=libraryElement('span','library-page-meta',moduleTitle(n.module));
     main.append(metadata);row.append(main);
@@ -95,7 +95,7 @@ export function createLibrary({getModel,getModule,getCurrent,getSelected,getRecy
       if(m.id===moduleId()){
         const nodes=own.filter(n=>!isDeletedNode(model(),n)&&n.overview!==false&&libraryIsPage(n)).slice().sort(libraryCompareNodes);let section;
         for(const n of nodes){if(n.section&&n.section!==section){section=n.section;const name=m.sections?.find(s=>s.id===section)?.title;if(name)group.append(libraryElement('div','state-section',name));}else if(!n.section)section=null;
-          const page=libraryElement('div','library-sidebar-page'),b=libraryButton(n.title,()=>locateNode?.(n.id),`state ${currentId()===n.id||selectedIds().includes(n.id)?'active':''}`);b.title=`定位「${n.title}」`;page.append(b);group.append(page);
+          const page=libraryElement('div','library-sidebar-page'),b=libraryButton(n.title,()=>locateNode?.(n.id),`state ${currentId()===n.id||selectedIds().includes(n.id)?'active':''}`);b.dataset.node=n.id;b.title=`定位「${n.title}」`;page.append(b);group.append(page);
         }
       }
       modules.append(group);
@@ -104,8 +104,14 @@ export function createLibrary({getModel,getModule,getCurrent,getSelected,getRecy
     if(openRecycle){const footer=libraryElement('div','library-sidebar-footer'),button=libraryButton(undefined,openRecycle,`library-recycle ${getRecycleOpen?.()?'active':''}`),count=recycleNodes(model()).length;button.title='回收站：查看已删除的内容';button.append(libraryIcon('delete'),libraryElement('span','','回收站'),libraryElement('span','library-recycle-count',String(count)));footer.append(button);nav.append(footer);}
     if(retainFocus){search.focus({preventScroll:true});if(search.type==='search')search.setSelectionRange(...selection);}
   }
+  function syncSelection(){
+    if(!sidebar)return;
+    const sel=new Set(selectedIds()),cur=currentId(),active=model().nodes.find(item=>item.id===cur)?.overviewAlias||cur;
+    for(const el of sidebar.querySelectorAll('.library-sidebar-page .state'))el.classList.toggle('active',cur===el.dataset.node||sel.has(el.dataset.node));
+    for(const el of sidebar.querySelectorAll('.library-page'))el.classList.toggle('active',active===el.dataset.node||sel.has(el.dataset.node));
+  }
   function focusSearch(){const search=sidebar?.querySelector('.library-search');search?.focus();search?.select();}
-  return {renderSidebar,focusSearch};
+  return {renderSidebar,focusSearch,syncSelection};
 }
 
 export const libraryStyles=`

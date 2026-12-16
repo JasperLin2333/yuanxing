@@ -49,14 +49,23 @@ export function compatibleSelectorTargets(html,selector,elements) {
   for(const part of parts){let rest=part.text.replace(/^(\*|[a-z][\w-]*)/i,'');rest=rest.replace(/([.#])((?:\\.|[\w-])+)|\[\s*[\w:-]+\s*(?:(?:\^=|\$=|\*=|~=|\|=|=)\s*(?:"[^"]*"|'[^']*'|[^\]\s]+)\s*i?)?\s*\]|:(?:first-child|last-child)|:(?:nth-child|nth-of-type)\(\s*(?:\d+|odd|even)\s*\)/gi,'');if(rest)return {supported:false,elements:[]};}
   try{return {supported:true,elements:(elements||compatElements(html)).filter(node=>compatMatches(node,parts)===true)};}catch{return {supported:false,elements:[]};}
 }
-function compatUpdateTags(html,marks) {
-  const edits=[...marks.entries()].map(([node,attributes])=>{
+function compatUpdateTags(html,marks,stripHandlers=null) {
+  const affected=new Map();
+  for(const [node,attributes] of marks)affected.set(node,{attributes,strip:false});
+  if(stripHandlers)for(const node of stripHandlers){const item=affected.get(node);if(item)item.strip=true;else affected.set(node,{attributes:null,strip:true});}
+  if(!affected.size)return html;
+  const edits=[...affected.entries()].map(([node,{attributes,strip}])=>{
     let tag=html.slice(node.start,node.end);
-    for(const [name,value] of Object.entries(attributes)){tag=tag.replace(new RegExp('\\s'+name+'(?:\\s*=\\s*(?:"[^"]*"|\'[^\']*\'|[^\\s>]+))?','gi'),'');tag=tag.replace(/\/?>(?=$)/,ending=>` ${name}="${compatEscape(value)}"${ending}`);}
+    if(strip)tag=tag.replace(/\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi,'');
+    if(attributes){
+      for(const [name,value] of Object.entries(attributes)){tag=tag.replace(new RegExp('\\s'+name+'(?:\\s*=\\s*(?:"[^"]*"|\'[^\']*\'|[^\\s>]+))?','gi'),'');tag=tag.replace(/\/?>(?=$)/,ending=>` ${name}="${compatEscape(value)}"${ending}`);}
+    }
     return {start:node.start,end:node.end,tag};
-  }).sort((a,b)=>b.start-a.start);
-  for(const edit of edits)html=html.slice(0,edit.start)+edit.tag+html.slice(edit.end);
-  return html;
+  }).sort((a,b)=>a.start-b.start);
+  const parts=[];let cursor=0;
+  for(const edit of edits){parts.push(html.slice(cursor,edit.start),edit.tag);cursor=edit.end;}
+  parts.push(html.slice(cursor));
+  return parts.join('');
 }
 function compatLocalActions(defaults) {
   let context={...defaults};const all=selector=>{try{return [...document.querySelectorAll(selector)];}catch{return [];}};
@@ -67,15 +76,20 @@ function compatLocalActions(defaults) {
   document.addEventListener('click',event=>{const element=event.target.closest?.('[data-yx-action]');if(!element||element.disabled)return;const action=element.dataset.yxAction,targets=all(element.dataset.yxTarget||'');if(['show','hide','toggle'].includes(action)){event.preventDefault();for(const target of targets)target.hidden=action==='toggle'?!target.hidden:action==='hide';}else if(action==='tab'){event.preventDefault();for(const target of all(element.dataset.yxGroup||'[data-yx-panel]'))target.hidden=!targets.includes(target);for(const sibling of element.parentElement.querySelectorAll('[data-yx-action="tab"]')){sibling.classList.toggle('active',sibling===element);sibling.setAttribute('aria-selected',String(sibling===element));}}else if(action==='set'&&element.dataset.yxKey){context[element.dataset.yxKey]=element.dataset.yxValue||'';paint();}});
   paint();
 }
-function compatPageHtml(html,marks,defaults) {
-  html=compatUpdateTags(html,marks);
-  const handlers=[];
-  const elements=compatElements(html),handlerMarks=new Map();
-  for(const element of elements){const own=[...element.attrs].filter(([name])=>/^on[a-z]+$/.test(name));if(!own.length)continue;const id='handler-'+handlers.length;handlerMarks.set(element,{'data-yuanxing-handler':id});for(const [name,code] of own)handlers.push({id,event:name.slice(2),code});}
-  html=compatUpdateTags(html,handlerMarks);
-  // 重新定位后逐标签删除内联处理器，不触碰 script/style 的文本。
-  const removals=compatElements(html).map(element=>{const original=html.slice(element.start,element.end),tag=original.replace(/\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi,'');return {element,tag,changed:tag!==original};}).filter(edit=>edit.changed).sort((a,b)=>b.element.start-a.element.start);
-  for(const {element,tag} of removals)html=html.slice(0,element.start)+tag+html.slice(element.end);
+function compatPageHtml(html,marks,defaults,elements=null) {
+  // 单遍定位同时应用标记、提取内联事件并剥离 on* 属性，避免重复三次全文解析 HTML。
+  const parsed=elements||compatElements(html),handlers=[],stripNodes=[];
+  for(const element of parsed){
+    let own=null;
+    for(const [name,code] of element.attrs)if(/^on[a-z]+$/.test(name)){if(!own)own=[];own.push([name,code]);}
+    if(!own)continue;
+    const id='handler-'+handlers.length;
+    const prev=marks.get(element);
+    marks.set(element,prev?{...prev,'data-yuanxing-handler':id}:{'data-yuanxing-handler':id});
+    stripNodes.push(element);
+    for(const [name,code] of own)handlers.push({id,event:name.slice(2),code});
+  }
+  html=compatUpdateTags(html,marks,stripNodes.length?stripNodes:null);
   let script=handlers.map(({id,event,code})=>`document.querySelector('[data-yuanxing-handler="${id}"]').addEventListener(${JSON.stringify(event)},function(event){const result=(function(event){${code}\n}).call(this,event);if(result===false)event.preventDefault();});`).join('\n');
   if(/data-yx-(?:action|bind|text|visible|initial-visible)/.test(html))script+=`\n(${compatLocalActions.toString()})(${JSON.stringify(defaults||{}).replace(/</g,'\\u003c')});`;
   if(script){const addition='<script>'+script.replace(/<\/script/gi,'<\\/script')+'</script>';html=/<\/body\s*>/i.test(html)?html.replace(/<\/body\s*>/i,addition+'</body>'):html+addition;}
@@ -99,36 +113,51 @@ function compatDocumentText(model,documentSources={}) {
 }
 export function createCompatibilityBundle(bundle) {
   const model=bundle.model,nodes=model.nodes.filter(n=>n.kind!=='note'),byId=new Map(nodes.map(n=>[n.id,n])),edges=model.edges.filter(e=>!e.diagram&&byId.has(e.from)&&byId.has(e.to)),adjacent=new Map(nodes.map(n=>[n.id,new Set()]));
-  for(const edge of edges){adjacent.get(edge.from).add(edge.to);adjacent.get(edge.to).add(edge.from);}
-  const components=[],seen=new Set();for(const node of nodes){if(seen.has(node.id))continue;const ids=[],queue=[node.id];while(queue.length){const id=queue.shift();if(seen.has(id))continue;seen.add(id);ids.push(id);queue.push(...adjacent.get(id));}components.push(ids);}
+  const edgesByFrom=new Map(),hasIncoming=new Set();
+  for(const edge of edges){
+    adjacent.get(edge.from).add(edge.to);adjacent.get(edge.to).add(edge.from);
+    let list=edgesByFrom.get(edge.from);if(!list){list=[];edgesByFrom.set(edge.from,list);}list.push(edge);
+    hasIncoming.add(edge.to);
+  }
+  const annByNode=new Map(),annByEdge=new Map();
+  for(const a of model.annotations||[]){
+    if(a.node){let list=annByNode.get(a.node);if(!list){list=[];annByNode.set(a.node,list);}list.push(a);}
+    if(a.edge){let list=annByEdge.get(a.edge);if(!list){list=[];annByEdge.set(a.edge,list);}list.push(a);}
+  }
+  const moduleTitles=new Map(model.modules.map(m=>[m.id,m.title]));
+  const components=[],seen=new Set();for(const node of nodes){if(seen.has(node.id))continue;const ids=[],queue=[node.id];let head=0;while(head<queue.length){const id=queue[head++];if(seen.has(id))continue;seen.add(id);ids.push(id);for(const next of adjacent.get(id))if(!seen.has(next))queue.push(next);}components.push(ids);}
   const manifest={requirements:[]},files={},bindings=[],limitations=[],documentText=compatDocumentText(model,bundle.documentSources);
-  for(const ids of components){const group=new Set(ids),pages=nodes.filter(n=>group.has(n.id)),entries=[...(model.experiences||[]),...(model.flows||[])],entry=entries.find(flow=>group.has(flow.entry))?.entry||model.modules.map(m=>m.entry).find(id=>group.has(id))||pages[0].id,groupEdges=edges.filter(e=>group.has(e.from));
-    const moduleIds=new Set(pages.map(n=>n.module)),requirement={id:'req-'+Buffer.from(pages[0].id).toString('hex'),title:moduleIds.size===1?model.modules.find(m=>m.id===pages[0].module)?.title||model.title:model.title,states:[],transitions:groupEdges.map((edge,i)=>({id:'T'+(i+1),to:edge.to,text:edge.condition||edge.label||byId.get(edge.to).title})),logic:[]};
+  const entries=[...(model.experiences||[]),...(model.flows||[])];
+  for(const ids of components){const group=new Set(ids),pages=nodes.filter(n=>group.has(n.id)),entry=entries.find(flow=>group.has(flow.entry))?.entry||model.modules.map(m=>m.entry).find(id=>group.has(id))||pages[0].id,groupEdges=edges.filter(e=>group.has(e.from));
+    const moduleIds=new Set(pages.map(n=>n.module)),requirement={id:'req-'+Buffer.from(pages[0].id).toString('hex'),title:moduleIds.size===1?moduleTitles.get(pages[0].module)||model.title:model.title,states:[],transitions:groupEdges.map((edge,i)=>({id:'T'+(i+1),to:edge.to,text:edge.condition||edge.label||byId.get(edge.to).title})),logic:[]};
     const transitionIds=new Map(groupEdges.map((edge,i)=>[edge.id,'T'+(i+1)]));
     for(const node of pages){const filename='states/'+Buffer.from(node.id).toString('hex')+'.html';requirement.states.push({id:node.id,html:filename,...(node.id===entry?{initial:true}:{}),desc:node.title});
-      let html=node.kind==='image'?`<main style="position:relative;width:${node.width}px;height:${node.height}px"><img src="${compatEscape(bundle.resources[node.id])}" alt="${compatEscape(node.title)}" style="width:100%;height:100%">${groupEdges.filter(e=>e.from===node.id&&e.rect).map(edge=>{const [x,y,w,h]=edge.rect;return `<button type="button" data-yuanxing-edge="${compatEscape(edge.id)}" aria-label="${compatEscape(edge.label||'继续')}" style="position:absolute;left:${x*100}%;top:${y*100}%;width:${w*100}%;height:${h*100}%;border:0;background:transparent"></button>`;}).join('')}</main>`:expandHTML(bundle.resources[node.id]||'',bundle.fragments||{});
+      const nodeEdges=edgesByFrom.get(node.id)||[];
+      let html=node.kind==='image'?`<main style="position:relative;width:${node.width}px;height:${node.height}px"><img src="${compatEscape(bundle.resources[node.id])}" alt="${compatEscape(node.title)}" style="width:100%;height:100%">${nodeEdges.filter(e=>e.rect).map(edge=>{const [x,y,w,h]=edge.rect;return `<button type="button" data-yuanxing-edge="${compatEscape(edge.id)}" aria-label="${compatEscape(edge.label||'继续')}" style="position:absolute;left:${x*100}%;top:${y*100}%;width:${w*100}%;height:${h*100}%;border:0;background:transparent"></button>`;}).join('')}</main>`:expandHTML(bundle.resources[node.id]||'',bundle.fragments||{});
       const elements=compatElements(html),marks=new Map(),logicByElement=new Map(),edgeByElement=new Map();
       const addLogic=(element,text)=>{if(!text?.trim())return;const key=element?.start??'unassigned',item=logicByElement.get(key)||{element,texts:[]};if(!item.texts.includes(text))item.texts.push(text);logicByElement.set(key,item);};
       const root=elements.find(e=>e.tag==='main')||elements.find(e=>e.tag==='body')||elements[0];
       addLogic(root,[node.rule?model.rules?.[node.rule]:'',node.description].filter(Boolean).join('\n\n'));
       for(const text of documentText.byNode.get(node.id)||[])addLogic(root,text);
-      for(const edge of groupEdges.filter(e=>e.from===node.id)){
+      for(const edge of nodeEdges){
         const selector=node.kind==='image'&&edge.rect?`[data-yuanxing-edge="${edge.id}"]`:edge.selector;
         const result=selector?compatibleSelectorTargets(html,selector,elements):{supported:false,elements:[]};
         if(!result.supported||!result.elements.length){limitations.push({type:result.supported?'missing-control':'selector-adaptation',node:node.id,edge:edge.id,selector:selector||null});addLogic(root,`${edge.label||'操作'} → ${byId.get(edge.to).title}${edge.description?'\n'+edge.description:''}`);continue;}
-        for(const matched of result.elements){const element=elements.find(e=>e.start===matched.start);const list=edgeByElement.get(element.start)||{element,edges:[]};list.edges.push(edge);edgeByElement.set(element.start,list);addLogic(element,[edge.rule?model.rules?.[edge.rule]:'',edge.description].filter(Boolean).join('\n\n'));}
+        for(const element of result.elements){const list=edgeByElement.get(element.start)||{element,edges:[]};list.edges.push(edge);edgeByElement.set(element.start,list);addLogic(element,[edge.rule?model.rules?.[edge.rule]:'',edge.description].filter(Boolean).join('\n\n'));}
         bindings.push({requirement:requirement.id,node:node.id,edge:edge.id,transition:transitionIds.get(edge.id),selector,when:edge.when||{},setContext:edge.setContext||{}});
       }
-      for(const annotation of model.annotations.filter(a=>a.node===node.id||a.edge&&groupEdges.some(e=>e.id===a.edge&&e.from===node.id))){const result=annotation.selector?compatibleSelectorTargets(html,annotation.selector,elements):null;const element=result?.elements[0];addLogic(element?elements.find(e=>e.start===element.start):root,annotation.text);}
+      const nodeAnns=[...(annByNode.get(node.id)||[])];
+      for(const edge of nodeEdges){const ea=annByEdge.get(edge.id);if(ea)for(const a of ea)if(a.node!==node.id)nodeAnns.push(a);}
+      for(const annotation of nodeAnns){const result=annotation.selector?compatibleSelectorTargets(html,annotation.selector,elements):null;const element=result?.elements[0];addLogic(element||root,annotation.text);}
       for(const {element,edges:targetEdges} of edgeByElement.values()){
         const conditional=targetEdges.length>1||targetEdges.some(e=>Object.keys(e.when||{}).length);
         if(conditional){marks.set(element,{'data-yuanxing-transition-ids':targetEdges.map(e=>transitionIds.get(e.id)).join(' ')});addLogic(element,targetEdges.map(e=>`${e.condition||e.label||'操作'}${Object.keys(e.when||{}).length?'（'+Object.entries(e.when).map(([key,value])=>`${key}=${JSON.stringify(value)}`).join('，')+'）':''} → ${byId.get(e.to).title}`).join('\n'));limitations.push({type:'conditional-transition',node:node.id,edges:targetEdges.map(e=>e.id)});}
         else marks.set(element,{'data-transition-id':transitionIds.get(targetEdges[0].id)});
       }
       for(const {element,texts} of logicByElement.values()){const id='L'+(requirement.logic.length+1);requirement.logic.push({id,text:texts.join('\n\n')});if(element)marks.set(element,{...marks.get(element),'data-logic-id':id});}
-      files[filename]=compatPageHtml(html,marks,{...model.contextDefaults,...node.initialContext});
+      files[filename]=compatPageHtml(html,marks,{...model.contextDefaults,...node.initialContext},elements);
       // 基础研发格式没有跨状态上下文协议，完整条件与原始节点仍保留在 yuanxing.model。
-      if(node.initialContext&&groupEdges.some(edge=>edge.to===node.id))limitations.push({type:'initial-context-flow',node:node.id});
+      if(node.initialContext&&hasIncoming.has(node.id))limitations.push({type:'initial-context-flow',node:node.id});
     }
     if(documentText.general.length)requirement.logic.push({id:'L'+(requirement.logic.length+1),text:documentText.general.join('\n\n')});
     manifest.requirements.push(requirement);

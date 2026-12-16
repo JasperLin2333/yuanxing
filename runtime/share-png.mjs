@@ -1,16 +1,19 @@
 // 仅处理常见的 8 位静态 RGB/RGBA PNG。其他格式、动画和不认识的块交还原图。
-import {inflateSync,deflateSync} from 'node:zlib';
+import zlib,{inflateSync,deflateSync} from 'node:zlib';
 import {isMainThread,parentPort,workerData} from 'node:worker_threads';
 
 const signature=Buffer.from([137,80,78,71,13,10,26,10]);
-const metadata=new Set(['sRGB','gAMA','cHRM','iCCP','pHYs','eXIf','tEXt','zTXt','iTXt','tIME','bKGD']);
-const crcTable=Uint32Array.from({length:256},(_,i)=>{
+const metadata=new Set(['sRGB','gAMA','cHRM','iCCP','pHYs','eXIf','tEXt','zTXt','iTXt','tIME','bKGD','cICP']);
+const droppableChunks=new Set(['iDOT']);
+const nativeCrc32=typeof zlib.crc32==='function'?zlib.crc32:null;
+const crcTable=nativeCrc32?null:Uint32Array.from({length:256},(_,i)=>{
   for(let bit=0;bit<8;bit++)i=(i>>>1)^((i&1)?0xedb88320:0);
   return i>>>0;
 });
 function checksum(bytes){
+  if(nativeCrc32)return nativeCrc32(bytes)>>>0;
   let crc=0xffffffff;
-  for(const byte of bytes)crc=crcTable[(crc^byte)&255]^(crc>>>8);
+  for(let i=0;i<bytes.length;i++)crc=crcTable[(crc^bytes[i])&255]^(crc>>>8);
   return (crc^0xffffffff)>>>0;
 }
 function makeChunk(type,data){
@@ -19,65 +22,124 @@ function makeChunk(type,data){
   chunk.writeUInt32BE(checksum(chunk.subarray(4,-4)),chunk.length-4);
   return chunk;
 }
-function paeth(a,b,c){
-  const p=a+b-c,da=Math.abs(p-a),db=Math.abs(p-b),dc=Math.abs(p-c);
-  return da<=db&&da<=dc?a:db<=dc?b:c;
-}
 function decodeRows(packed,width,height,channels){
   const stride=width*channels,rowSize=stride+1;
   const bytes=inflateSync(packed,{maxOutputLength:rowSize*height});
   if(bytes.length!==rowSize*height)return;
   const pixels=Buffer.allocUnsafe(stride*height);
   for(let y=0;y<height;y++){
-    const row=y*rowSize,start=y*stride,filter=bytes[row];
-    if(filter>4)return;
-    for(let x=0;x<stride;x++){
-      const at=start+x;
-      const left=x>=channels?pixels[at-channels]:0;
-      const up=y?pixels[at-stride]:0;
-      const corner=y&&x>=channels?pixels[at-stride-channels]:0;
-      let predictor=0;
-      switch(filter){
-        case 1: predictor=left;break;
-        case 2: predictor=up;break;
-        case 3: predictor=(left+up)>>>1;break;
-        case 4: predictor=paeth(left,up,corner);break;
+    const row=y*rowSize,srcBase=row+1,start=y*stride,filter=bytes[row];
+    if(filter===0){
+      bytes.copy(pixels,start,srcBase,srcBase+stride);
+    }else if(filter===1){
+      for(let x=0;x<channels;x++)pixels[start+x]=bytes[srcBase+x];
+      for(let x=channels;x<stride;x++)pixels[start+x]=(bytes[srcBase+x]+pixels[start+x-channels])&255;
+    }else if(filter===2){
+      if(!y)bytes.copy(pixels,start,srcBase,srcBase+stride);
+      else{const upBase=start-stride;for(let x=0;x<stride;x++)pixels[start+x]=(bytes[srcBase+x]+pixels[upBase+x])&255;}
+    }else if(filter===3){
+      if(!y){
+        for(let x=0;x<channels;x++)pixels[start+x]=bytes[srcBase+x];
+        for(let x=channels;x<stride;x++)pixels[start+x]=(bytes[srcBase+x]+(pixels[start+x-channels]>>>1))&255;
+      }else{
+        const upBase=start-stride;
+        for(let x=0;x<channels;x++)pixels[start+x]=(bytes[srcBase+x]+(pixels[upBase+x]>>>1))&255;
+        for(let x=channels;x<stride;x++)pixels[start+x]=(bytes[srcBase+x]+((pixels[start+x-channels]+pixels[upBase+x])>>>1))&255;
       }
-      pixels[at]=bytes[row+1+x]+predictor;
-    }
+    }else if(filter===4){
+      if(!y){
+        for(let x=0;x<channels;x++)pixels[start+x]=bytes[srcBase+x];
+        for(let x=channels;x<stride;x++)pixels[start+x]=(bytes[srcBase+x]+pixels[start+x-channels])&255;
+      }else{
+        const upBase=start-stride;
+        for(let x=0;x<channels;x++)pixels[start+x]=(bytes[srcBase+x]+pixels[upBase+x])&255;
+        for(let x=channels;x<stride;x++){
+          const a=pixels[start+x-channels],b=pixels[upBase+x],c=pixels[upBase+x-channels];
+          const p=a+b-c;
+          let da=p-a;if(da<0)da=-da;
+          let db=p-b;if(db<0)db=-db;
+          let dc=p-c;if(dc<0)dc=-dc;
+          const pr=da<=db&&da<=dc?a:db<=dc?b:c;
+          pixels[start+x]=(bytes[srcBase+x]+pr)&255;
+        }
+      }
+    }else return;
   }
   return pixels;
 }
 
 // 对每行计算 PNG 五种滤波方式的残差，选绝对值之和最小的一行交给 DEFLATE。
 const byteCost=Uint8Array.from({length:256},(_,v)=>Math.min(v,256-v));
+const quantLevels=Uint8Array.from({length:256},(_,v)=>Math.min(255,Math.round(v/16)*16));
 function filterRows(pixels,width,height,channels){
   const stride=width*channels,rows=Buffer.allocUnsafe((stride+1)*height);
-  const candidates=Array.from({length:5},()=>Buffer.allocUnsafe(stride));
-  const [none,sub,up,average,paethRow]=candidates;
+  const sub=Buffer.allocUnsafe(stride),up=Buffer.allocUnsafe(stride),avg=Buffer.allocUnsafe(stride),paethRow=Buffer.allocUnsafe(stride);
   for(let y=0;y<height;y++){
-    const start=y*stride,scores=[0,0,0,0,0];
-    for(let x=0;x<stride;x++){
-      const at=start+x,value=pixels[at];
-      const left=x>=channels?pixels[at-channels]:0;
-      const above=y?pixels[at-stride]:0;
-      const corner=y&&x>=channels?pixels[at-stride-channels]:0;
-      none[x]=value;
-      sub[x]=value-left;
-      up[x]=value-above;
-      average[x]=value-((left+above)>>>1);
-      paethRow[x]=value-paeth(left,above,corner);
-      scores[0]+=byteCost[value];
-      scores[1]+=byteCost[sub[x]];
-      scores[2]+=byteCost[up[x]];
-      scores[3]+=byteCost[average[x]];
-      scores[4]+=byteCost[paethRow[x]];
+    const start=y*stride,upBase=start-stride;
+    let s0=0,s1=0,s2=0,s3=0,s4=0;
+    if(!y){
+      for(let x=0;x<channels;x++){
+        const v=pixels[start+x],c=byteCost[v];
+        sub[x]=v;up[x]=v;avg[x]=v;paethRow[x]=v;
+        s0+=c;s1+=c;s2+=c;s3+=c;s4+=c;
+      }
+      for(let x=channels;x<stride;x++){
+        const v=pixels[start+x],left=pixels[start+x-channels];
+        const dSub=(v-left)&255,dAvg=(v-(left>>>1))&255;
+        sub[x]=dSub;up[x]=v;avg[x]=dAvg;paethRow[x]=dSub;
+        s0+=byteCost[v];s1+=byteCost[dSub];s2+=byteCost[v];s3+=byteCost[dAvg];s4+=byteCost[dSub];
+      }
+    }else{
+      for(let x=0;x<channels;x++){
+        const v=pixels[start+x],above=pixels[upBase+x];
+        const dUp=(v-above)&255,dAvg=(v-(above>>>1))&255;
+        sub[x]=v;up[x]=dUp;avg[x]=dAvg;paethRow[x]=dUp;
+        s0+=byteCost[v];s1+=byteCost[v];s2+=byteCost[dUp];s3+=byteCost[dAvg];s4+=byteCost[dUp];
+      }
+      for(let x=channels;x<stride;x++){
+        const v=pixels[start+x],left=pixels[start+x-channels],above=pixels[upBase+x],corner=pixels[upBase+x-channels];
+        const dSub=(v-left)&255,dUp=(v-above)&255,dAvg=(v-((left+above)>>>1))&255;
+        const p=left+above-corner;
+        let da=p-left;if(da<0)da=-da;
+        let db=p-above;if(db<0)db=-db;
+        let dc=p-corner;if(dc<0)dc=-dc;
+        const pr=da<=db&&da<=dc?left:db<=dc?above:corner;
+        const dPaeth=(v-pr)&255;
+        sub[x]=dSub;up[x]=dUp;avg[x]=dAvg;paethRow[x]=dPaeth;
+        s0+=byteCost[v];s1+=byteCost[dSub];s2+=byteCost[dUp];s3+=byteCost[dAvg];s4+=byteCost[dPaeth];
+      }
     }
-    const filter=scores.indexOf(Math.min(...scores)),offset=y*(stride+1);
+    let filter=0,best=s0;
+    if(s1<best){best=s1;filter=1;}
+    if(s2<best){best=s2;filter=2;}
+    if(s3<best){best=s3;filter=3;}
+    if(s4<best){filter=4;}
+    const offset=y*(stride+1);
     rows[offset]=filter;
-    candidates[filter].copy(rows,offset+1);
+    if(filter===0)pixels.copy(rows,offset+1,start,start+stride);
+    else if(filter===1)sub.copy(rows,offset+1);
+    else if(filter===2)up.copy(rows,offset+1);
+    else if(filter===3)avg.copy(rows,offset+1);
+    else paethRow.copy(rows,offset+1);
   }
   return rows;
+}
+
+export function isStaticPng(input){
+  if(input.length<16384||input.length>32*1024*1024||!input.subarray(0,8).equals(signature))return false;
+  let hasIhdr=false,hasIdat=false,ended=false;
+  for(let at=8;at+12<=input.length;){
+    const length=input.readUInt32BE(at),end=at+12+length;
+    if(end>input.length)return false;
+    const type=input.toString('ascii',at+4,at+8);
+    if(checksum(input.subarray(at+4,end-4))!==input.readUInt32BE(end-4))return false;
+    if(type==='IHDR'){if(at!==8||length!==13)return false;hasIhdr=true;}
+    else if(type==='acTL'||type==='fcTL'||type==='fdAT')return false;
+    else if(type==='IDAT'){if(!hasIhdr)return false;hasIdat=true;}
+    else if(type==='IEND'){if(length||end!==input.length)return false;ended=true;break;}
+    at=end;
+  }
+  return ended&&hasIhdr&&hasIdat;
 }
 
 export function optimizePng(input,{lightweight=false}={}){
@@ -95,6 +157,7 @@ export function optimizePng(input,{lightweight=false}={}){
     }else if(type==='IDAT'){if(!header||after.length)return input;idat.push(data);}
     else if(type==='IEND'){if(length||end!==input.length)return input;ended=true;break;}
     else if(metadata.has(type))(idat.length?after:before).push(input.subarray(at,end));
+    else if(droppableChunks.has(type)){}
     else return input;
     at=end;
   }
@@ -121,9 +184,8 @@ export function optimizePng(input,{lightweight=false}={}){
   const encode=()=>deflateSync(filterRows(rgb,width,height,outChannels),{level:9});
   let compressed=encode();
   if(simplify){
-    const levels=Uint8Array.from({length:256},(_,v)=>Math.min(255,Math.round(v/16)*16));
     for(let i=0;i<rgb.length;i+=outChannels){
-      rgb[i]=levels[rgb[i]];rgb[i+1]=levels[rgb[i+1]];rgb[i+2]=levels[rgb[i+2]];
+      rgb[i]=quantLevels[rgb[i]];rgb[i+1]=quantLevels[rgb[i+1]];rgb[i+2]=quantLevels[rgb[i+2]];
     }
     const quantized=encode();
     // 平滑渐变原本就很好压缩，有损处理只有在文件更小时才采用。

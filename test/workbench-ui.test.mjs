@@ -6,9 +6,12 @@ import {exportDocumentMarkdown} from '../runtime/document.mjs';
 const app=await readFile(new URL('../runtime/app.mjs',import.meta.url),'utf8');
 const documentSource=await readFile(new URL('../runtime/document.mjs',import.meta.url),'utf8');
 
-test('工作台导出、旧版兼容导出及 Markdown 导出均等待文字保存',async()=>{
+test('导出菜单仅保留导出工作台与需求文档，完整原型视图可见且可导出，导出前等待文字保存',async()=>{
   const index=await readFile(new URL('../runtime/index.html',import.meta.url),'utf8'),menu=index.match(/<div id="export-options"[\s\S]*?<\/div>/)[0];
-  assert.deepEqual([...menu.matchAll(/data-action="([^"]+)"/g)].map(match=>match[1]),['export-all','export-lossless','export-legacy','export-document']);
+  assert.deepEqual([...menu.matchAll(/data-action="([^"]+)"/g)].map(match=>match[1]),['export-all','export-document']);
+  const css=await readFile(new URL('../runtime/style.css',import.meta.url),'utf8');
+  assert.doesNotMatch(css,/\.experience\s+#export-menu/);
+  assert.doesNotMatch(css,/\.readonly\s+#export-menu/);
   const calls=[],elements=new Map(),get=id=>{if(!elements.has(id))elements.set(id,{firstChild:{textContent:''},hidden:true});return elements.get(id);};
   const model={title:'项目',modules:[{id:'main',title:'主流程'}],nodes:[{id:'p1',module:'main',title:'列表',kind:'html'}],edges:[],document:{version:1,title:'项目需求文档',blocks:[{id:'b1',type:'text',format:'heading1',text:'1. 概述'},{id:'b2',type:'source',path:'需求/prd.md',section:'2. 详情'},{id:'b3',type:'prototype',node:'p1'},{id:'b4',type:'table',rows:[{id:'r1',cells:[{id:'c1',blocks:[{id:'t1',type:'text',text:'字段'}]},{id:'c2',blocks:[{id:'t2',type:'text',text:'说明'}]}]},{id:'r2',cells:[{id:'c3',blocks:[{id:'t3',type:'text',text:'名称'}]},{id:'c4',blocks:[{id:'t4',type:'text',text:'必填'}]}]}]}]}};
   const bundle={documentSources:{[JSON.stringify(['需求/prd.md','2. 详情',false])]:'## 2. 详情\n\n<span style="color:#d92d20">重点要求</span>\n\n![图1](assets/source-1.png)'},documentImagePaths:{[JSON.stringify(['需求/prd.md','2. 详情',false])]:{'assets/source-1.png':'../artifact/assets/demo.png'}}};
@@ -35,6 +38,13 @@ test('工作台导出、旧版兼容导出及 Markdown 导出均等待文字保�
   assert.equal(calls[2][3],'text/markdown;charset=utf-8');
   assert.match(calls[2][1],/^# 项目需求文档\n\n## 1\. 概述\n\n## 2\. 详情\n\n重点要求\n\n!\[图1\]\(\.\.\/artifact\/assets\/demo\.png\)\n\n\| 字段 \| 说明 \|\n\| --- \| --- \|\n\| 名称 \| 必填 \|\n$/);
 
+  calls.length=0;
+  state.readonly=true;state.originalReadonly=false;
+  await context.exportFile('review');
+  assert.equal(calls.length,4);
+  assert.deepEqual(calls[3],['download','<html>工作台</html>','项目-完整评审台.html','text/html']);
+  state.readonly=false;
+
   state.documentView.flush=async()=>{throw new Error('原文冲突');};calls.length=0;await assert.rejects(context.exportFile('document'),/原文冲突/);assert.equal(calls.length,0);assert.equal(get('#export-trigger').disabled,false);
 });
 
@@ -52,13 +62,14 @@ test('离线分享支持导出离线工作台 HTML 或需求文档 MD，且不�
   assert.equal(trigger.disabled,false);
 });
 
-test('需求文档使用同一个顶栏侧栏按钮，折叠目录不改画布偏好，文档没有结构编辑控件',()=>{
+test('需求文档使用同一个顶栏侧栏按钮，折叠目录不改画布偏好，只在对应内容旁提供排版操作',()=>{
   const elements=new Map(),get=key=>{if(!elements.has(key))elements.set(key,{classList:{toggle(){}},attrs:{},setAttribute(name,value){this.attrs[name]=value;}});return elements.get(key);};let open=true,writes=0;
   const state={documentMode:true,panels:{sidebar:true,inspector:true},documentView:{isOutlineOpen:()=>open,toggleOutline(){open=!open;}},$:get,document:{querySelector:get},localStorage:{setItem(){writes++;}},resizePage(){throw new Error('文档折叠不触发画布缩放');}};
   const context=vm.createContext(state);vm.runInContext(app.slice(app.indexOf('function renderPanels('),app.indexOf('function installControlTooltips(')),context);context.renderPanels();context.togglePanel('sidebar');
   const control=get('[data-action="panel-sidebar"]');assert.equal(open,false);assert.equal(control.attrs['aria-controls'],'yuanxing-document-outline');assert.equal(control.attrs['aria-expanded'],'false');assert.equal(state.panels.sidebar,true);assert.equal(writes,0);
   state.documentMode=false;context.renderPanels();assert.equal(control.attrs['aria-controls'],'sidebar');assert.equal(control.attrs['aria-expanded'],'true');
-  assert.doesNotMatch(documentSource.slice(documentSource.indexOf('export function createDocumentView(')),/doc-toolbar|doc-format|doc-grip|draggable|addControl|doc-column-resizer/);
+  assert.doesNotMatch(documentSource.slice(documentSource.indexOf('export function createDocumentView(')),/doc-toolbar|doc-format/);
+  assert.match(documentSource,/if\(host.readonly\|\|!host.changeStructure\)return;/);
 });
 
 test('连续文字修订逐次保存，保存期间的新输入和引用改名均保留；失败时保留草稿',async()=>{

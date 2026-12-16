@@ -1,4 +1,4 @@
-import {promises as fs} from 'node:fs';
+import {promises as fs, watch as fsWatch} from 'node:fs';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {createServer} from 'node:http';
@@ -11,26 +11,44 @@ import {gzip} from 'node:zlib';
 import {promisify} from 'node:util';
 import {exportArtifactTag,createCompatibilityBundle} from './compatibility.mjs';
 import {compactExportBoot,restoreExportBoot,packExportArtifactAsync} from './export-data.mjs';
-import {offlineCore,offlineLibrary,offlineApp,offlineStyles,offlineIndex,offlinePlayer} from './offline-compile.mjs';
+import {offlineRouting,offlineDocument,offlineCore,offlineLibrary,offlineApp,offlineStyles,offlineIndex,offlinePlayer,minifyCSS,minifyJS} from './offline-compile.mjs';
 import {launchIdentity} from './launcher.mjs';
 import {safePath} from './paths.mjs';
 export {safePath} from './paths.mjs';
-import {documentSourceBlocks,documentSourceKey,documentSourceRange,extractDocumentSource,patchDocumentSource,walkDocument} from './document.mjs';
+import {documentSourceBlocks,documentSourceKey,documentSourceRange,extractDocumentSource,patchDocumentSource,updateDocumentAnchors,walkDocument} from './document.mjs';
 import {clone,migrateNodeState,isDeletedNode,validate,exportSubset,expandHTML,importManifest,exportIssues,descriptionImagePaths,removeNodes,mergeProject} from './core.mjs';
 const exec=promisify(execFile),tool=path.dirname(fileURLToPath(import.meta.url));
 const sha=value=>createHash('sha256').update(value).digest('hex');
-const gzipEditorProject=promisify(gzip);
+const gzipAsync=promisify(gzip);
 const inside=(root,target)=>target===root||target.startsWith(root+path.sep);
+const statSig=stat=>`${stat.mode}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+async function fileStatSig(target){
+  try{
+    const stat=await fs.lstat(target,{bigint:true});
+    return stat.isSymbolicLink()?statSig(stat)+':'+await fs.readlink(target)+':'+statSig(await fs.stat(target,{bigint:true})):statSig(stat);
+  }catch(error){if(error.code==='ENOENT')return 'missing';throw error;}
+}
+async function mapLimit(items,limit,fn){
+  const results=new Array(items.length);
+  let next=0;
+  const worker=async()=>{while(next<items.length){const i=next++;results[i]=await fn(items[i],i);}};
+  await Promise.all(Array.from({length:Math.min(limit,items.length)},worker));
+  return results;
+}
 // 版本探测只读文件元数据，不重复读取和编码页面、图片。ctime 同时覆盖保留 mtime 的替换。
-async function fingerprint(target){
+async function fingerprint(target,collected=null){
   try{
     const stat=await fs.lstat(target,{bigint:true});
     if(stat.isDirectory()){
       const names=(await fs.readdir(target)).filter(name=>!['__pycache__','.workbench-snapshots','workbench.json','workbench.json.lock','workbench.json.lock.recover'].includes(name)&&!name.endsWith('.tmp')).sort();
-      return sha(JSON.stringify(await Promise.all(names.map(async name=>[name,await fingerprint(path.join(target,name))]))));
+      const digest=sha(JSON.stringify(await Promise.all(names.map(async name=>[name,await fingerprint(path.join(target,name),collected)]))));
+      collected?.set(target,digest);
+      return digest;
     }
-    return sha([stat.mode,stat.ino,stat.size,stat.mtimeNs,stat.ctimeNs,stat.isSymbolicLink()?await fs.readlink(target):''].join(':'));
-  }catch(error){if(error.code==='ENOENT')return 'missing';throw error;}
+    const digest=sha([stat.mode,stat.ino,stat.size,stat.mtimeNs,stat.ctimeNs,stat.isSymbolicLink()?await fs.readlink(target):''].join(':'));
+    collected?.set(target,digest);
+    return digest;
+  }catch(error){if(error.code==='ENOENT'){collected?.set(target,'missing');return 'missing';}throw error;}
 }
 // 只有项目显式声明的完整校验输入才可复用；符号链接可能指向未监视的内容，遇到时退回逐次校验。
 async function validationFingerprint(target){
@@ -85,23 +103,81 @@ function assertClipboardHTML(text,label){
 export async function createStore(root,{builder,validator,extension}={}){
   const projectExtension=await loadProjectExtension(extension);
   root=await fs.realpath(root);const artifact=await fs.realpath(path.join(root,'artifact')),modelFile=path.join(artifact,'workbench.json');if(!inside(root,artifact))throw new Error('artifact 目录越界');let building,buildSig,queue=Promise.resolve(),validationSig,validationFlight;
-  async function readModel(){try{const raw=await fs.readFile(await safePath(artifact,'workbench.json'),'utf8');return {model:migrateNodeState(JSON.parse(raw)),revision:sha(raw)};}catch(error){if(error.code!=='ENOENT')throw error;const manifest=JSON.parse(await fs.readFile(await safePath(artifact,'manifest.json'),'utf8'));const model=importManifest(manifest);for(const r of manifest.requirements||[])for(const s of r.states||[]){const html=await fs.readFile(await safePath(artifact,s.html),'utf8');for(const t of r.transitions||[])if(html.includes(`data-transition-id="${t.id}"`))model.edges.push({id:`${r.id}:${s.id}:${t.id}`,from:`${r.id}:${s.id}`,to:`${r.id}:${t.to}`,label:t.id,selector:`[data-transition-id="${t.id}"]`});}return {model,revision:'import'};}}
-  const renderInputs=model=>model.nodes.filter(n=>n.kind!=='note').map(n=>({id:n.id,path:n.path,render:n.render}));
-  // 同一份构建输入同时用于失效判断和轻量资源版本，包含同目录辅助脚本及参考图片。
-  async function buildInputs(model){return sha(JSON.stringify([renderInputs(model),await Promise.all([...(builder?[path.dirname(await safePath(root,builder))]:[]),...['components','modules','assets'].map(dir=>path.join(artifact,dir)),...(projectExtension?[projectExtension.root]:[])].map(fingerprint))]));}
-  async function documentInputs(model){
-    const files=new Set(),sources=new Map();
-    for(const block of documentSourceBlocks(model)){
-      const file=await safePath(root,block.path);files.add(file);
-      if(!sources.has(block.path))sources.set(block.path,await fs.readFile(file,'utf8'));
-      const text=extractDocumentSource(sources.get(block.path),block.section,block.omitHeading);
-      for(const match of text.matchAll(/`[^`]*`|!\[[^\]\n]*\]\(([^)\n]+)\)/g))if(match[1])files.add(await safePath(root,path.posix.normalize(path.posix.join(path.posix.dirname(block.path),match[1]))));
+  const projectKey=sha(root);
+  let modelCache=null,bundleCache=null;
+  const assetCache=new Map(),pageCache=new Map(),mdCache=new Map();
+  async function readModelCached(){
+    try{
+      const target=await safePath(artifact,'workbench.json');
+      const sig=await fileStatSig(target);
+      if(modelCache&&modelCache.target===target&&modelCache.sig===sig)return modelCache.value;
+      const raw=await fs.readFile(target,'utf8');
+      const value={model:migrateNodeState(JSON.parse(raw)),revision:sha(raw)};
+      modelCache={target,sig,value};
+      return value;
+    }catch(error){
+      if(error.code!=='ENOENT')throw error;
+      modelCache=null;
+      const manifest=JSON.parse(await fs.readFile(await safePath(artifact,'manifest.json'),'utf8'));
+      const model=importManifest(manifest);
+      for(const r of manifest.requirements||[])for(const s of r.states||[]){const html=await fs.readFile(await safePath(artifact,s.html),'utf8');for(const t of r.transitions||[])if(html.includes(`data-transition-id="${t.id}"`))model.edges.push({id:`${r.id}:${s.id}:${t.id}`,from:`${r.id}:${s.id}`,to:`${r.id}:${t.to}`,label:t.id,selector:`[data-transition-id="${t.id}"]`});}
+      return {model,revision:'import'};
     }
-    return Promise.all([...files].map(fingerprint));
   }
-  async function sourceVersion(model){return sha(JSON.stringify([await fingerprint(artifact),await buildInputs(model),await documentInputs(model)]));}
-  async function runtimeVersion(){return sha(JSON.stringify(await Promise.all([tool,...(projectExtension?[projectExtension.root]:[])].map(fingerprint))));}
-  async function status(){const {model,revision}=await readModel();return {revision,sourceVersion:await sourceVersion(model),runtimeVersion:await runtimeVersion()};}
+  async function readModel(){const cached=await readModelCached();return {model:clone(cached.model),revision:cached.revision};}
+  async function readMarkdownCached(file){
+    const sig=await fileStatSig(file);
+    let entry=mdCache.get(file);
+    if(!entry||entry.sig!==sig){
+      const text=await fs.readFile(file,'utf8');
+      entry={sig,text,sections:new Map()};
+      mdCache.set(file,entry);
+      if(mdCache.size>64)mdCache.delete(mdCache.keys().next().value);
+    }
+    return entry;
+  }
+  async function getMarkdownSection(block){
+    const file=await safePath(root,block.path);
+    const entry=await readMarkdownCached(file);
+    const key=documentSourceKey(block);
+    let section=entry.sections.get(key);
+    if(!section){
+      const text=extractDocumentSource(entry.text,block.section,block.omitHeading);
+      const refs=[];
+      for(const match of text.matchAll(/`[^`]*`|!\[[^\]\n]*\]\(([^)\n]+)\)/g))if(match[1])refs.push({full:match[0],raw:match[1],relative:path.posix.normalize(path.posix.join(path.posix.dirname(block.path),match[1]))});
+      section={text,version:sha(text),refs};
+      entry.sections.set(key,section);
+    }
+    return {file,section};
+  }
+  const renderInputs=model=>model.nodes.filter(n=>n.kind!=='note').map(n=>({
+    id:n.id,path:n.path,render:n.render,
+    ...(builder&&Array.isArray(n.sources)?{title:n.title,initialContext:n.initialContext,copySourcePath:n.copySourcePath,deleted:n.deleted}:{}),
+  }));
+  // 同一份构建输入同时用于失效判断和轻量资源版本，包含同目录辅助脚本及参考图片。
+  async function buildInputs(model,knownHashes=null){
+    const dirs=[...(builder?[path.dirname(await safePath(root,builder))]:[]),...['components','modules','assets'].map(dir=>path.join(artifact,dir)),...(projectExtension?[projectExtension.root]:[])];
+    if(builder&&model.nodes.some(n=>Array.isArray(n.sources)&&n.sources.some(s=>typeof s==='string'&&s.startsWith('artifact/pages/'))))dirs.push(path.join(artifact,'pages'));
+    const hashes=await Promise.all(dirs.map(dir=>knownHashes?.has(dir)?knownHashes.get(dir):fingerprint(dir)));
+    return sha(JSON.stringify([renderInputs(model),hashes]));
+  }
+  async function documentInputs(model,knownHashes=null){
+    const files=new Set();
+    for(const block of documentSourceBlocks(model)){
+      const {file,section}=await getMarkdownSection(block);
+      files.add(file);
+      for(const ref of section.refs)files.add(await safePath(root,ref.relative));
+    }
+    return Promise.all([...files].map(file=>knownHashes?.has(file)?knownHashes.get(file):fingerprint(file)));
+  }
+  async function sourceVersion(model){
+    const subhashes=new Map();
+    const artifactHash=await fingerprint(artifact,subhashes);
+    const [bHash,dHashes]=await Promise.all([buildInputs(model,subhashes),documentInputs(model,subhashes)]);
+    return sha(JSON.stringify([artifactHash,bHash,dHashes]));
+  }
+  async function runtimeVersion(){return sha(JSON.stringify(await Promise.all([tool,...(projectExtension?[projectExtension.root]:[])].map(dir=>fingerprint(dir)))));}
+  async function status(){const {model,revision}=await readModelCached();const [sv,rv]=await Promise.all([sourceVersion(model),runtimeVersion()]);return {revision,sourceVersion:sv,runtimeVersion:rv};}
   async function buildIfNeeded(model){
     if(!builder)return;const previous=building,job=(async()=>{
       if(previous)await previous;
@@ -109,39 +185,148 @@ export async function createStore(root,{builder,validator,extension}={}){
       await exec('python3',[script],{cwd:root,maxBuffer:2*1024*1024});buildSig=sig;
     })();building=job;try{await job;}finally{if(building===job)building=null;}
   }
-  async function load(){const {model,revision}=await readModel(),errors=validate(model);if(errors.length)throw new Error(errors.join('；'));await buildIfNeeded(model);const resources={},fragments={},images={},documentSources={},documentSourceVersions={},documentImagePaths={};
-    const fileData=new Map(),pages=new Map();
+  async function readAssetCached(file,mime){
+    const sig=await fileStatSig(file);
+    let entry=assetCache.get(file);
+    if(!entry||entry.sig!==sig||entry.mime!==mime){
+      const dataURL=await readDataURL(file,mime);
+      entry={sig,mime,dataURL,hash:sha(dataURL)};
+      assetCache.set(file,entry);
+      if(assetCache.size>512)assetCache.delete(assetCache.keys().next().value);
+    }
+    return entry;
+  }
+  async function pageEntryValid(entry,file){
+    if(!entry)return false;
+    if(await fileStatSig(file)!==entry.sig)return false;
+    if(entry.deps&&entry.deps.size){
+      for(const [depFile,depSig] of entry.deps){if(await fileStatSig(depFile)!==depSig)return false;}
+    }
+    return true;
+  }
+  async function load(){
+    const {model:cachedModel,revision}=await readModelCached(),errors=validate(cachedModel);
+    if(errors.length)throw new Error(errors.join('；'));
+    await buildIfNeeded(cachedModel);
+    const [sv,rv]=await Promise.all([sourceVersion(cachedModel),runtimeVersion()]);
+    const cacheKey=revision+':'+sv+':'+rv;
+    if(bundleCache&&bundleCache.key===cacheKey){
+      const b=bundleCache.bundle;
+      return {model:clone(b.model),revision:b.revision,projectKey:b.projectKey,runtimeVersion:b.runtimeVersion,resources:{...b.resources},fragments:{...b.fragments},images:{...b.images},documentSources:{...b.documentSources},documentSourceVersions:{...b.documentSourceVersions},documentImagePaths:{...b.documentImagePaths},sourcesSignature:b.sourcesSignature,sourceVersion:b.sourceVersion};
+    }
+    const model=clone(cachedModel);
+    const resources={},fragments={},images={},documentSources={},documentSourceVersions={},documentImagePaths={};
+    const resourceHashes={},fragmentHashes={},imageHashes={},docSourceHashes={};
+    const inflightAssets=new Map(),inflightPages=new Map();
     function readAsset(file,mime){
-      if(!fileData.has(file))fileData.set(file,readDataURL(file,mime));
-      return fileData.get(file);
+      if(!inflightAssets.has(file))inflightAssets.set(file,readAssetCached(file,mime).then(e=>e.dataURL));
+      return inflightAssets.get(file);
     }
-    async function readPage(file){
-      if(!pages.has(file)){
+    async function readAssetWithHash(file,mime){
+      const entry=await readAssetCached(file,mime);
+      inflightAssets.set(file,Promise.resolve(entry.dataURL));
+      return entry;
+    }
+    function readPageEntry(file){
+      if(!inflightPages.has(file))inflightPages.set(file,(async()=>{
+        const existing=pageCache.get(file);
+        if(await pageEntryValid(existing,file))return existing;
+        const sig=await fileStatSig(file);
         const input=await fs.readFile(file,'utf8');
-        pages.set(file,projectExtension?.declarative?freeze(input):await inlineHTML(input,file,artifact,readAsset));
-      }
-      return pages.get(file);
+        const deps=new Map();
+        // 在读文件前记录版本。内嵌途中发生覆盖时，旧页面不能命中新文件的缓存。
+        const html=projectExtension?.declarative?freeze(input):await inlineHTML(input,file,artifact,readAsset,async dep=>{
+          if(deps.has(dep))return;
+          const version=await fileStatSig(dep);
+          if(!deps.has(dep))deps.set(dep,version);
+        });
+        const entry={sig,html,hash:sha(html),deps};
+        pageCache.set(file,entry);
+        if(pageCache.size>1024)pageCache.delete(pageCache.keys().next().value);
+        return entry;
+      })());
+      return inflightPages.get(file);
     }
-    async function readImage(relative){const file=await safePath(artifact,relative),mime={'.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp'}[path.extname(file).toLowerCase()];if(!mime)throw new Error('图片格式不支持');return readAsset(file,mime);}
-    async function addFragment(key,trail=[]){if(trail.includes(key))throw new Error('组件循环引用');if(fragments[key]!==undefined)return;const text=await readPage(await safePath(artifact,key));fragments[key]=text;for(const match of text.matchAll(/<!--\s*include:([^>]+?)\s*-->/g))await addFragment(match[1],[...trail,key]);}
-    for(const n of model.nodes){if(n.kind==='note')continue;const file=await safePath(artifact,n.path);if(n.kind==='image'){resources[n.id]=await readImage(n.path);}else{resources[n.id]=await readPage(file);for(const match of resources[n.id].matchAll(/<!--\s*include:([^>]+?)\s*-->/g))await addFragment(match[1]);assertOffline(expandHTML(resources[n.id],fragments),n.title,projectExtension?.declarative);}}
-    for(const relative of descriptionImagePaths(model)){try{images[relative]=await readImage(relative);}catch(error){throw new Error(`说明图片无法读取：${relative}（${error.code==='ENOENT'?'文件不存在':error.message}）`);}}
-    const sourceFiles=new Map();
+    async function readImageEntry(relative){
+      const file=await safePath(artifact,relative),mime={'.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp'}[path.extname(file).toLowerCase()];
+      if(!mime)throw new Error('图片格式不支持');
+      return readAssetWithHash(file,mime);
+    }
+    async function addFragment(key,trail=[]){
+      if(trail.includes(key))throw new Error('组件循环引用');
+      if(fragments[key]!==undefined)return;
+      const entry=await readPageEntry(await safePath(artifact,key));
+      fragments[key]=entry.html;fragmentHashes[key]=entry.hash;
+      for(const match of entry.html.matchAll(/<!--\s*include:([^>]+?)\s*-->/g))await addFragment(match[1],[...trail,key]);
+    }
+    const nonNoteNodes=model.nodes.filter(n=>n.kind!=='note');
+    await mapLimit(nonNoteNodes,16,async n=>{
+      const file=await safePath(artifact,n.path);
+      if(n.kind==='image'){
+        const entry=await readImageEntry(n.path);
+        resources[n.id]=entry.dataURL;resourceHashes[n.id]=entry.hash;
+      }else{
+        const entry=await readPageEntry(file);
+        resources[n.id]=entry.html;resourceHashes[n.id]=entry.hash;
+      }
+    });
+    for(const n of nonNoteNodes){
+      if(n.kind==='html'){
+        for(const match of resources[n.id].matchAll(/<!--\s*include:([^>]+?)\s*-->/g))await addFragment(match[1]);
+        assertOffline(expandHTML(resources[n.id],fragments),n.title,projectExtension?.declarative);
+      }
+    }
+    const descImages=descriptionImagePaths(model);
+    await mapLimit(descImages,16,async relative=>{
+      try{const entry=await readImageEntry(relative);images[relative]=entry.dataURL;imageHashes[relative]=entry.hash;}
+      catch(error){throw new Error(`说明图片无法读取：${relative}（${error.code==='ENOENT'?'文件不存在':error.message}）`);}
+    });
     for(const block of documentSourceBlocks(model)){
-      if(!sourceFiles.has(block.path))sourceFiles.set(block.path,await fs.readFile(await safePath(root,block.path),'utf8'));
-      let text=extractDocumentSource(sourceFiles.get(block.path),block.section,block.omitHeading);
-      documentSourceVersions[documentSourceKey(block)]=sha(text);
-      const imagePaths=documentImagePaths[documentSourceKey(block)]={};
+      const {section}=await getMarkdownSection(block);
+      const key=documentSourceKey(block);
+      let text=section.text;
+      documentSourceVersions[key]=section.version;
+      const imagePaths=documentImagePaths[key]={};
       const replacements=new Map();
-      for(const match of text.matchAll(/`[^`]*`|!\[[^\]\n]*\]\(([^)\n]+)\)/g))if(match[1]){
-        const relative=path.posix.normalize(path.posix.join(path.posix.dirname(block.path),match[1]));
-        const file=await safePath(root,relative),mime={'.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp'}[path.extname(file).toLowerCase()];
+      for(const ref of section.refs){
+        const file=await safePath(root,ref.relative),mime={'.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp'}[path.extname(file).toLowerCase()];
         if(!mime)throw new Error('需求正文图片格式不支持');
-        const key='assets/source-'+sha(relative).slice(0,20)+path.extname(file).toLowerCase();images[key]=await readAsset(file,mime);imagePaths[key]=match[1];replacements.set(match[0],match[0].replace('('+match[1]+')','('+key+')'));
+        const alias='assets/source-'+sha(ref.relative).slice(0,20)+path.extname(file).toLowerCase();
+        const entry=await readAssetWithHash(file,mime);
+        images[alias]=entry.dataURL;imageHashes[alias]=entry.hash;imagePaths[alias]=ref.raw;
+        replacements.set(ref.full,ref.full.replace('('+ref.raw+')','('+alias+')'));
       }
-      text=text.replace(/`[^`]*`|!\[[^\]\n]*\]\(([^)\n]+)\)/g,match=>replacements.get(match)||match);documentSources[documentSourceKey(block)]=text;
+      if(replacements.size)text=text.replace(/`[^`]*`|!\[[^\]\n]*\]\(([^)\n]+)\)/g,match=>replacements.get(match)||match);
+      documentSources[key]=text;
+      docSourceHashes[key]=replacements.size?sha(text):section.version;
     }
-    return {model,revision,projectKey:sha(root),runtimeVersion:await runtimeVersion(),resources,fragments,images,documentSources,documentSourceVersions,documentImagePaths,sourcesSignature:sha(JSON.stringify(resources)+JSON.stringify(fragments)+JSON.stringify(images)+JSON.stringify(documentSources)),sourceVersion:await sourceVersion(model)};
+    const sigHash=createHash('sha256');
+    for(const map of [resourceHashes,fragmentHashes,imageHashes,docSourceHashes]){
+      sigHash.update('\0');
+      for(const k of Object.keys(map).sort())sigHash.update(k).update('\x01').update(map[k]).update('\x02');
+    }
+    const result={model,revision,projectKey,runtimeVersion:rv,resources,fragments,images,documentSources,documentSourceVersions,documentImagePaths,sourcesSignature:sigHash.digest('hex'),sourceVersion:sv};
+    bundleCache={key:cacheKey,bundle:result};
+    return {model:clone(result.model),revision:result.revision,projectKey:result.projectKey,runtimeVersion:result.runtimeVersion,resources:{...result.resources},fragments:{...result.fragments},images:{...result.images},documentSources:{...result.documentSources},documentSourceVersions:{...result.documentSourceVersions},documentImagePaths:{...result.documentImagePaths},sourcesSignature:result.sourcesSignature,sourceVersion:result.sourceVersion};
+  }
+  async function watchDirs(){
+    const dirs=new Set([artifact,tool]);
+    if(builder)dirs.add(path.dirname(await safePath(root,builder)));
+    if(projectExtension?.root)dirs.add(projectExtension.root);
+    try{
+      const {model}=await readModelCached();
+      for(const block of documentSourceBlocks(model)){
+        const file=await safePath(root,block.path).catch(()=>null);
+        if(!file)continue;
+        dirs.add(path.dirname(file));
+        const {section}=await getMarkdownSection(block);
+        for(const ref of section.refs){
+          const image=await safePath(root,ref.relative).catch(()=>null);
+          if(image)dirs.add(path.dirname(image));
+        }
+      }
+    }catch{}
+    return [...dirs];
   }
   async function transaction(operation){const previous=queue;let release;queue=new Promise(resolve=>release=resolve);await previous;try{return await operation();}finally{release();}}
   function assertRevision(actual,revision,required=false){if((required||revision!==undefined)&&actual.revision!==revision){const error=new Error('项目已被外部修改');error.status=409;throw error;}}
@@ -188,16 +373,20 @@ export async function createStore(root,{builder,validator,extension}={}){
     const restore=value=>typeof value==='string'?value.replace(/!\[([^\]\n]*)\]\(([^)\n]+)\)/g,(all,alt,url)=>aliases.has(url)?`![${alt}](${aliases.get(url)})`:all):value;
     const patched=patchDocumentSource(original,block,{...change,before:restore(change.before),value:restore(change.value)}),next=clone(actual.model),beforeVersions={},documentSources={},documentSourceVersions={},documentImagePaths={},keyChanges={};
     const prior=documentSourceBlocks(actual.model).filter(item=>item.path===block.path),after=documentSourceBlocks(next).filter(item=>item.path===block.path);
-    const previousStarts={},sourceLineShifts={};
+    const previousStarts={},previousTexts={},sourceLineShifts={};
     for(const item of prior){
       const key=documentSourceKey(item),range=documentSourceRange(original,item.section,item.omitHeading);
-      beforeVersions[key]=sha(range.text);previousStarts[key]=range.firstLine;
+      beforeVersions[key]=sha(range.text);previousStarts[key]=range.firstLine;previousTexts[key]=range.text;
     }
     for(const item of after){
       const oldKey=documentSourceKey(item);if(patched.rename&&item.section===patched.rename.before)item.section=patched.rename.after;
       const key=documentSourceKey(item);keyChanges[oldKey]=key;
       const range=documentSourceRange(patched.text,item.section,item.omitHeading);
       const text=range.text;documentSourceVersions[key]=sha(text);
+      if(patched.removedLine===undefined){
+        const relativeLine=previousStarts[change.key]+change.line-previousStarts[oldKey];
+        if(relativeLine>=0&&text!==previousTexts[oldKey])updateDocumentAnchors(next,item,previousTexts[oldKey],text,relativeLine);
+      }
       if(patched.removedLine!==undefined){
         const previousStart=previousStarts[oldKey];
         sourceLineShifts[oldKey]={removed:patched.removedLine-previousStart,offset:range.firstLine-previousStart};
@@ -251,7 +440,30 @@ export async function createStore(root,{builder,validator,extension}={}){
     const job=(async()=>{if(prior)await prior;const before=await snapshot();if(before&&before===validationSig)return;await exec('python3',[script,'--validate'],{cwd:root,maxBuffer:2*1024*1024});const after=await snapshot();validationSig=before&&before===after?after:undefined;})();
     validationFlight=job;try{await job;}finally{if(validationFlight===job)validationFlight=undefined;}
   }
-  return {root,artifact,load,status,readModel,save,saveDocumentSource,upload,importClipboard,check,extension:projectExtension};
+  return {root,artifact,load,status,runtimeVersion,watchDirs,readModel,save,saveDocumentSource,upload,importClipboard,check,extension:projectExtension};
+}
+let offlineShellCache=null;
+async function loadOfflineShell(){
+  const sig=await fingerprint(tool);
+  if(offlineShellCache&&offlineShellCache.sig===sig)return offlineShellCache;
+  const stripImports=text=>text.replace(/^import[^\n]+\n/gm,'').replace(/^export \{[^\n]+\} from [^\n]+\n/gm,'');
+  const stripExports=text=>stripImports(text).replace(/^export (?=(?:async )?function |const |let |class )/gm,'');
+  const [nodeStateRaw,cssRaw,docRaw,docPlayerRaw,coreRaw,routingRaw,playerRaw,handoffRaw,libraryRaw,appRaw,updatesRaw,selectRaw,extRaw,codecRaw,indexRaw,fflateRaw,fflateLic]=await Promise.all([
+    'node-state.mjs','style.css','document.mjs','document-player.mjs','core.mjs','routing.mjs','player.mjs','handoff.mjs','library.mjs','app.mjs','updates.mjs','select.mjs','extension.mjs','artifact-codec.mjs','index.html','fflate.min.js','FFLATE-LICENSE'
+  ].map(name=>fs.readFile(path.join(tool,name),'utf8')));
+  const css=minifyCSS(offlineStyles(cssRaw));
+  const sharedBase=minifyJS([
+    stripExports(offlineRouting(stripImports(routingRaw))),stripExports(nodeStateRaw),stripExports(offlineDocument(stripImports(docRaw))),stripExports(offlineCore(stripImports(coreRaw))),
+    stripExports(offlinePlayer(stripImports(playerRaw))),stripExports(docPlayerRaw),stripExports(handoffRaw),
+    stripExports(offlineLibrary(stripImports(libraryRaw))),stripExports(updatesRaw),stripExports(selectRaw)
+  ].join('\n'));
+  const defaultExtension=minifyJS(stripExports(extRaw));
+  const appRuntime=minifyJS(offlineApp(stripExports(appRaw)));
+  const codec=minifyJS(codecRaw.replace(/^export /gm,''));
+  const restore=`${codec}\nif(globalThis.YUANXING_BOOT.sharedStrings)globalThis.YUANXING_BOOT=(${minifyJS(restoreExportBoot.toString())})(globalThis.YUANXING_BOOT,decodeExportArtifact(JSON.parse(document.getElementById('yuanxing-artifact').textContent)));`;
+  const indexHtml=offlineIndex(indexRaw).replace('<link rel="stylesheet" href="/style.css">',()=>`<style>${css}</style>`);
+  offlineShellCache={sig,sharedBase,defaultExtension,appRuntime,restore,indexHtml,fflateRaw,fflateLic};
+  return offlineShellCache;
 }
 export async function standalone(bundle,{module,entryModule,view='review',flow,extension,legacy=false,lightweight=true}={}){
   const projectExtension=typeof extension==='string'?await loadProjectExtension(extension):extension;
@@ -276,42 +488,136 @@ export async function standalone(bundle,{module,entryModule,view='review',flow,e
   for(const n of model.nodes.filter(n=>n.kind==='html'))assertOffline(expandHTML(resources[n.id],bundle.fragments),n.title);
   const fragments={},add=key=>{if(fragments[key]!==undefined)return;fragments[key]=bundle.fragments[key];for(const m of fragments[key].matchAll(/<!--\s*include:([^>]+?)\s*-->/g))add(m[1]);};for(const text of Object.values(resources))for(const m of text.matchAll(/<!--\s*include:([^>]+?)\s*-->/g))add(m[1]);
   const strip=text=>text.replace(/^import[^\n]+\n/gm,'').replace(/^export \{[^\n]+\} from [^\n]+\n/gm,''),inline=text=>text.replace(/<\/script/gi,'<\\/script');
-  const nodeStateCode=strip(await fs.readFile(path.join(tool,'node-state.mjs'),'utf8'));
-  const css=offlineStyles(await fs.readFile(path.join(tool,'style.css'),'utf8')),documentCode=strip(await fs.readFile(path.join(tool,'document.mjs'),'utf8')),documentPlayer=strip(await fs.readFile(path.join(tool,'document-player.mjs'),'utf8')),core=offlineCore(strip(await fs.readFile(path.join(tool,'core.mjs'),'utf8'))),routing=strip(await fs.readFile(path.join(tool,'routing.mjs'),'utf8')),player=offlinePlayer(strip(await fs.readFile(path.join(tool,'player.mjs'),'utf8'))),handoff=strip(await fs.readFile(path.join(tool,'handoff.mjs'),'utf8')),library=offlineLibrary(strip(await fs.readFile(path.join(tool,'library.mjs'),'utf8'))),app=offlineApp(strip(await fs.readFile(path.join(tool,'app.mjs'),'utf8')));
-  const updatesCode=strip(await fs.readFile(path.join(tool,'updates.mjs'),'utf8')),selectCode=strip(await fs.readFile(path.join(tool,'select.mjs'),'utf8'));
-  const extensionCode=projectExtension?(await Promise.all(projectExtension.files.map(async file=>fs.readFile(await safePath(projectExtension.root,file),'utf8')))).map(strip).join('\n'):strip(await fs.readFile(path.join(tool,'extension.mjs'),'utf8'));
-  // 内置画布直接使用 routing.mjs；项目扩展仍可使用旧版全局路由接口。
-  const vendorFiles=projectExtension?['libavoid.min.js','libavoid-routing.js','fflate.min.js']:['fflate.min.js'];
-  const notices=projectExtension?['LIBAVOID-LICENSE','DRAWIO-LICENSE','DRAWIO-NOTICE','FFLATE-LICENSE','THIRD-PARTY-README.md']:['FFLATE-LICENSE'];
-  const vendors=(await Promise.all(vendorFiles.map(name=>fs.readFile(path.join(tool,name),'utf8')))).join('\n');
-  const licenses=(await Promise.all(notices.map(name=>fs.readFile(path.join(tool,name),'utf8')))).join('\n\n');
-  // 旧格式为直接读取资源字节的研发脚本保留项目原图。
-  if(!legacy)await optimizeShareImages([resources,fragments,images],lightweight);
+  const [shell,extensionCode]=await Promise.all([
+    loadOfflineShell(),
+    projectExtension?(Promise.all(projectExtension.files.map(async file=>fs.readFile(await safePath(projectExtension.root,file),'utf8'))).then(files=>minifyJS(files.map(strip).join('\n')))):Promise.resolve(null),
+    legacy?null:optimizeShareImages([resources,fragments,images],lightweight)
+  ]);
+  const ext=extensionCode??shell.defaultExtension;
+  // 内置画布直接使用 routing.mjs；仅当项目扩展实际引用旧版 Avoid 全局路由时才附带 libavoid。
+  const needsAvoid=!!projectExtension&&/\bAvoid(?:Routing)?\b/.test(ext);
+  let vendors=shell.fflateRaw,licenses=shell.fflateLic;
+  if(needsAvoid){
+    const [la,lr,l1,l2,l3,l4]=await Promise.all(['libavoid.min.js','libavoid-routing.js','LIBAVOID-LICENSE','DRAWIO-LICENSE','DRAWIO-NOTICE','THIRD-PARTY-README.md'].map(name=>fs.readFile(path.join(tool,name),'utf8')));
+    vendors=[la,lr,shell.fflateRaw].join('\n');
+    licenses=[l1,l2,l3,shell.fflateLic,l4].join('\n\n');
+  }
   const exportBundle={model,resources,fragments,images,documentSources,...(Object.values(documentImagePaths).some(paths=>Object.keys(paths).length)?{documentImagePaths}:{})},compatible=createCompatibilityBundle(exportBundle);
   const data=JSON.stringify(compactExportBoot({readonly:true,view,flow,...(legacy?{legacy:true}:{}),bundle:exportBundle},compatible)).replace(/</g,'\\u003c').replace(/\u2028/g,'\\u2028').replace(/\u2029/g,'\\u2029');
-  const codec=(await fs.readFile(path.join(tool,'artifact-codec.mjs'),'utf8')).replace(/^export /gm,'');
-  const restore=`${codec}\nif(globalThis.YUANXING_BOOT.sharedStrings)globalThis.YUANXING_BOOT=(${restoreExportBoot.toString()})(globalThis.YUANXING_BOOT,decodeExportArtifact(JSON.parse(document.getElementById('yuanxing-artifact').textContent)));`;
-  let html=offlineIndex(await fs.readFile(path.join(tool,'index.html'),'utf8'));html=html.replace('<link rel="stylesheet" href="/style.css">',()=>`<style>${css}</style>`).replace('<!-- routing-vendor -->',()=>`<script>${inline(vendors)}</script><script type="text/plain" id="third-party-licenses">${inline(licenses)}</script>`).replace('<script type="module" src="/app.mjs"></script>',()=>`<script>globalThis.YUANXING_BOOT=${data};</script><script type="module">${inline([restore,routing,nodeStateCode,documentCode,core,player,documentPlayer,handoff,library,updatesCode,selectCode,extensionCode,'const esc=escapeHTML;',app].join('\n'))}</script>`);
+  let html=shell.indexHtml.replace('<!-- routing-vendor -->',()=>`<script>${inline(vendors)}</script><script type="text/plain" id="third-party-licenses">${inline(licenses)}</script>`).replace('<script type="module" src="/app.mjs"></script>',()=>`<script>globalThis.YUANXING_BOOT=${data};</script><script type="module">${inline([shell.restore,shell.sharedBase,ext,'const esc=escapeHTML;',shell.appRuntime].join('\n'))}</script>`);
   const packed=await packExportArtifactAsync(compatible,{legacy});
   html=html.replace('</head>',()=>exportArtifactTag(packed)+'</head>');
   return html;
 }
 async function body(req){const parts=[];let bytes=0;for await(const part of req){const buffer=Buffer.isBuffer(part)?part:Buffer.from(part);bytes+=buffer.length;if(bytes>64*1024*1024)throw new Error('图片或数据过大');parts.push(buffer);}return JSON.parse(Buffer.concat(parts,bytes).toString('utf8')||'{}');}
-export function createHandler(store,token,{basePath="",projectId,projects,launcherIdentity}={}){return async(req,res)=>{
+const staticAssets=new Set(['/app.mjs','/editor-transfer.mjs','/artifact-codec.mjs','/document.mjs','/document-player.mjs','/handoff.mjs','/select.mjs','/core.mjs','/node-state.mjs','/routing.mjs','/library.mjs','/player.mjs','/updates.mjs','/style.css','/libavoid.min.js','/libavoid-routing.js']);
+const staticCache=new Map();
+function acceptsGzip(req){
+  return (req.headers['accept-encoding']||'').split(',').some(item=>{
+    const [coding,quality]=item.trim().toLowerCase().split(/\s*;\s*q=/);
+    return coding==='gzip'&&(quality===undefined||Number(quality)>0);
+  });
+}
+async function readStaticAsset(filePath){
+  const sig=await fileStatSig(filePath);
+  let entry=staticCache.get(filePath);
+  if(!entry||entry.sig!==sig){
+    const text=await fs.readFile(filePath,'utf8');
+    const etag=`"${sha(sig+':'+text.length).slice(0,16)}"`;
+    const gz=text.length>=2048?await gzipAsync(text,{level:6}):null;
+    entry={sig,text,etag,gz};
+    staticCache.set(filePath,entry);
+  }
+  return entry;
+}
+const eventStreams=Symbol('eventStreams');
+export function createHandler(store,token,{basePath="",projectId,projects,launcherIdentity}={}){
+  // 仅保留本项目最后一次完整的压缩响应。增量请求的资源清单属于各自标签页。
+  let initialResponse=null;
+  async function editorResponse(bundle,inventory,gzip){
+    const key=inventory==='v2'&&gzip&&bundle.revision&&bundle.sourceVersion&&bundle.runtimeVersion&&bundle.sourcesSignature
+      ?JSON.stringify([bundle.revision,bundle.sourceVersion,bundle.runtimeVersion,bundle.sourcesSignature]):null;
+    if(key&&initialResponse?.key===key)return initialResponse.pending;
+    const pending=(async()=>{
+      const data=JSON.stringify(packEditorProject(bundle,inventory,sha));
+      const compressed=data.length>=65536&&gzip;
+      return {compressed,result:compressed?await gzipAsync(data,{level:1}):data};
+    })();
+    if(key){
+      initialResponse={key,pending};
+      const clear=()=>{if(initialResponse?.pending===pending)initialResponse=null;};
+      pending.then(({result})=>{if(result.length>16*1024*1024)clear();},clear);
+    }
+    return pending;
+  }
+  const sseClients=new Set();
+  const watchers=new Map();
+  let notifyTimer=null,watchFlight=null;
+  function broadcastChange(){
+    if(!sseClients.size)return;
+    clearTimeout(notifyTimer);
+    notifyTimer=setTimeout(()=>{
+      notifyTimer=null;
+      for(const client of sseClients)if(client.headersSent!==false&&!client.writableEnded)client.write('event: change\ndata: {}\n\n');
+    },60);
+  }
+  // 编排与正文都能引入新目录。复用现有监听，最后一个标签页离开时释放。
+  async function syncWatchers(){
+    if(!sseClients.size||!store.watchDirs)return;
+    if(watchFlight)return watchFlight;
+    watchFlight=(async()=>{
+      const dirs=new Set(await store.watchDirs());
+      if(!sseClients.size)return;
+      for(const [dir,w] of watchers)if(!dirs.has(dir)){w.close();watchers.delete(dir);}
+      for(const dir of dirs){
+        if(watchers.has(dir))continue;
+        try{
+          const w=fsWatch(dir,{recursive:true},(_,name)=>{
+            if(name&&(name.endsWith('.tmp')||name.endsWith('.lock')||name.includes('__pycache__')))return;
+            broadcastChange();
+          });
+          w.on('error',()=>{w.close();if(watchers.get(dir)===w)watchers.delete(dir);});
+          w.unref?.();
+          watchers.set(dir,w);
+        }catch{/* 不支持递归监听时仍按版本轮询。 */}
+      }
+    })();
+    try{await watchFlight;}finally{watchFlight=null;}
+  }
+  function stopWatchersIfIdle(){
+    if(sseClients.size)return;
+    clearTimeout(notifyTimer);notifyTimer=null;
+    for(const w of watchers.values())w.close();
+    watchers.clear();
+  }
+  return async(req,res)=>{
   const send=(status,data,type='application/json')=>{res.writeHead(status,{'Content-Type':type+'; charset=utf-8','Cache-Control':'no-store'});res.end(type==='application/json'?JSON.stringify(data):data);};
   try{const url=new URL(req.url,'http://localhost');const host=req.headers.host||'';if(!/^(127\.0\.0\.1|localhost)(:\d+)?$/.test(host))return send(403,{error:'仅允许本机访问'});
     if(['PUT','POST','DELETE'].includes(req.method)){if(req.headers.authorization!==`Bearer ${token}`||req.headers.origin&&new URL(req.headers.origin).host!==host)return send(403,{error:'请求来源不正确'});}
     if(req.method==='GET'&&url.pathname==='/api/launcher')return send(200,{app:'yuanxing',identity:launcherIdentity});
+    if(req.method==='GET'&&url.pathname==='/api/project/events'){
+      const streams=req[eventStreams];
+      if(streams?.closing)return send(503,{error:'工作台正在重启'});
+      streams?.add(res);
+      sseClients.add(res);
+      let heartbeat;
+      (res.once?res:req).once('close',()=>{
+        clearInterval(heartbeat);streams?.delete(res);sseClients.delete(res);stopWatchersIfIdle();
+      });
+      await syncWatchers().catch(()=>{});
+      if(!sseClients.has(res)||streams?.closing||res.destroyed)return;
+      res.writeHead(200,{'Content-Type':'text/event-stream; charset=utf-8','Cache-Control':'no-store','Connection':'keep-alive'});
+      res.write('event: ready\ndata: {}\n\n');
+      heartbeat=setInterval(()=>res.write(': ping\n\n'),25000);
+      heartbeat.unref?.();
+      return;
+    }
     if(req.method==='GET'&&url.pathname==='/api/project'){
       const bundle=await store.load(),inventory=req.headers['x-yuanxing-images'];
-      if(typeof inventory!=='string'||inventory.split(',',1)[0]!=='v1')return send(200,bundle);
-      const data=JSON.stringify(packEditorProject(bundle,inventory,sha));
-      const gzipAccepted=(req.headers['accept-encoding']||'').split(',').some(item=>{
-        const [coding,quality]=item.trim().toLowerCase().split(/\s*;\s*q=/);
-        return coding==='gzip'&&(quality===undefined||Number(quality)>0);
-      });
-      const compressed=data.length>=65536&&gzipAccepted;
-      const result=compressed?await gzipEditorProject(data,{level:1}):data;
+      if(sseClients.size)await syncWatchers().catch(()=>{});
+      const ver=typeof inventory==='string'?inventory.split(',',1)[0]:'';
+      if(ver!=='v1'&&ver!=='v2')return send(200,bundle);
+      const {compressed,result}=await editorResponse(bundle,inventory,acceptsGzip(req));
       res.writeHead(200,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store',...(compressed?{'Content-Encoding':'gzip'}:{})});
       return res.end(result);
     }
@@ -321,14 +627,44 @@ export function createHandler(store,token,{basePath="",projectId,projects,launch
     if(req.method==='POST'&&url.pathname==='/api/clipboard/import')return send(200,await store.importClipboard(await body(req)));
     if(['PUT','DELETE'].includes(req.method)&&url.pathname==='/api/document/source')return send(200,await store.saveDocumentSource({...await body(req),removeLine:req.method==='DELETE'}));
     if(req.method==='POST'&&url.pathname==='/api/export'){await store.check();return send(200,await standalone(await store.load(),{...await body(req),extension:store.extension}),'text/html');}
-    if(req.method==='GET'&&url.pathname==='/'){const runtimeVersion=(await store.status()).runtimeVersion,projectKey=sha(store.root);let html=await fs.readFile(path.join(tool,'index.html'),'utf8');html=html.replace('<script type="module" src="/app.mjs">',`<script>globalThis.YUANXING_BOOT={...${JSON.stringify({token,basePath,projectId,projects,runtimeVersion,projectKey}).replace(/</g,"\\u003c")}};</script><script type="module" src="/app.mjs">`);if(basePath)html=html.replace('href="/style.css"',`href="${basePath}/style.css"`).replace('src="/app.mjs"',`src="${basePath}/app.mjs"`);return send(200,html,'text/html');}
-    if(req.method==='GET'&&url.pathname==='/extension.mjs')return send(200,store.extension?await extensionSource(store.extension,store.extension.entry,basePath):await fs.readFile(path.join(tool,'extension.mjs'),'utf8'),'text/javascript');
+    if(req.method==='GET'&&url.pathname==='/'){
+      const [runtimeVersion,indexEntry]=await Promise.all([
+        store.runtimeVersion?store.runtimeVersion():store.status().then(s=>s.runtimeVersion),
+        readStaticAsset(path.join(tool,'index.html'))
+      ]);
+      const boot=JSON.stringify({token,basePath,projectId,projects,runtimeVersion,projectKey:sha(store.root)}).replace(/</g,'\\u003c');
+      // 与编辑器模块并行请求项目。只预取首次完整响应，后续同步仍按标签页声明已有资源。
+      const preload='<script>globalThis.YUANXING_BOOT='+boot+';(()=>{const b=globalThis.YUANXING_BOOT;b.initialProject=fetch(b.basePath+"/api/project",{headers:{"x-yuanxing-images":"v2"},signal:globalThis.AbortSignal?.timeout?.(60000)});b.initialProject.catch(()=>{});})();</script>';
+      let html=indexEntry.text.replace('</title>',()=>'</title>'+preload)
+        .replace('<body>','<body><div id="workbench-loading" role="status">正在加载工作台…</div>');
+      if(basePath)html=html.replace('href="/style.css"','href="'+basePath+'/style.css"').replace('src="/app.mjs"','src="'+basePath+'/app.mjs"');
+      return send(200,html,'text/html');
+    }
+    if(req.method==='GET'&&url.pathname==='/extension.mjs')return send(200,store.extension?await extensionSource(store.extension,store.extension.entry,basePath):(await readStaticAsset(path.join(tool,'extension.mjs'))).text,'text/javascript');
     if(req.method==='GET'&&url.pathname.startsWith('/project-extension/')){const file=url.pathname.slice('/project-extension/'.length);if(!store.extension?.files.includes(file))return send(404,{error:'扩展资源不存在'});return send(200,await extensionSource(store.extension,file,basePath),'text/javascript');}
-    if(req.method==='GET'&&['/app.mjs','/editor-transfer.mjs','/artifact-codec.mjs','/document.mjs','/document-player.mjs','/handoff.mjs','/select.mjs','/core.mjs','/node-state.mjs','/routing.mjs','/library.mjs','/player.mjs','/updates.mjs','/style.css','/libavoid.min.js','/libavoid-routing.js'].includes(url.pathname))return send(200,await fs.readFile(path.join(tool,url.pathname.slice(1)),'utf8'),url.pathname.endsWith('.css')?'text/css':'text/javascript');
+    if(req.method==='GET'&&staticAssets.has(url.pathname)){
+      const entry=await readStaticAsset(path.join(tool,url.pathname.slice(1)));
+      const type=url.pathname.endsWith('.css')?'text/css':'text/javascript';
+      if(req.headers['if-none-match']===entry.etag){res.writeHead(304,{'ETag':entry.etag,'Cache-Control':'no-cache'});return res.end('');}
+      const useGzip=entry.gz&&acceptsGzip(req);
+      res.writeHead(200,{'Content-Type':type+'; charset=utf-8','Cache-Control':'no-cache','ETag':entry.etag,...(useGzip?{'Content-Encoding':'gzip'}:{})});
+      return res.end(useGzip?entry.gz:entry.text);
+    }
     send(404,{error:'入口不存在'});
   }catch(error){const detail=String(error.stderr||'').match(/ValueError:\s*([\s\S]*)/)?.[1]?.trim();send(error.status||400,{error:detail||error.message,...error.details});}
 };}
-export function gracefulShutdown(server){const stop=()=>{server.close(()=>process.exit(0));server.closeIdleConnections?.();};process.once('SIGTERM',stop);process.once('SIGINT',stop);return server;}
+export function gracefulShutdown(server){
+  const streams=new Set();
+  server.prependListener('request',req=>{req[eventStreams]=streams;});
+  const stop=()=>{
+    streams.closing=true;
+    server.close(()=>process.exit(0));
+    // 长连接不会自行结束。只关闭通知流，保存、导出等普通请求仍等其完成。
+    for(const res of streams)res.end();
+    server.closeIdleConnections?.();
+  };
+  process.once('SIGTERM',stop);process.once('SIGINT',stop);return server;
+}
 export async function serve(root,{port=4318,open=false,builder,validator,extension,sessionToken}={}){
   const store=await createStore(root,{builder,validator,extension});await store.load();
   const token=sessionToken||randomBytes(24).toString('hex'),launcherIdentity=launchIdentity({root:store.root,builder,validator,extension}),server=gracefulShutdown(createServer(createHandler(store,token,{launcherIdentity})));

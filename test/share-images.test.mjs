@@ -64,23 +64,46 @@ test('原画质逐像素可还原，轻量版限制色差并保留透明度、�
   const damaged=Buffer.from(png);damaged[42]^=1;assert.equal(optimizePng(damaged),damaged);
 });
 test('仅替换展示图片，HTML 脚本、注释、事件和开发数据保留原文',async()=>{
-  const png=sample(),url=prefix+png.toString('base64'),smaller=prefix+optimizePng(png,{lightweight:true}).toString('base64');
+  const png=sample(),url=prefix+png.toString('base64');
   const untouched='<script>const image=\'<img src="'+url+'">\';</script><!-- <img src="'+url+'"> --><textarea><img src="'+url+'"></textarea><button data-src="'+url+'" onclick=\'show("'+url+'")\'>查看</button>';
   const show=value=>'<img src="'+value+'"><style>.photo{background:url('+value+')}</style><div style="background:url('+value+')"></div>';
   const section={direct:url,html:untouched+show(url)};
   await optimizeShareImages([section],true);
-  assert.equal(section.direct,smaller);assert.ok(section.html===untouched+show(smaller));
+  assert.match(section.direct,/^data:image\/(png|webp);base64,/);
+  assert.ok(section.direct.length<url.length);
+  assert.ok(section.html===untouched+show(section.direct));
 });
 test('默认轻量、原画质及旧版导出从同一素材生成，原件可由旧版导出取回',async()=>{
   const png=sample(),url=prefix+png.toString('base64');
   const bundle={model:{version:1,title:'图片',modules:[{id:'main',title:'首页',entry:'n'}],nodes:[{id:'n',module:'main',kind:'image',path:'assets/p.png',title:'图',x:0,y:0,width,height}],edges:[],annotations:[]},resources:{n:url},fragments:{},images:{}};
-  for(const flags of [{},{lightweight:false},{lightweight:true},{legacy:true}]){
+  const results={};
+  for(const [name,flags] of [['default',{}],['lossless',{lightweight:false}],['lightweight',{lightweight:true}],['legacy',{legacy:true}]]){
     const html=await standalone(bundle,flags);
     const artifact=decodeExportArtifact(JSON.parse(html.match(/<script[^>]*id="yuanxing-artifact"[^>]*>(.*?)<\/script>/s)[1]),gunzipSync);
     const boot=restoreExportBoot(JSON.parse(html.match(/<script>globalThis.YUANXING_BOOT=(.*?);<\/script>/s)[1]),artifact);
-    const output=flags.legacy?png:optimizePng(png,{lightweight:flags.lightweight??true});
-    assert.ok(boot.bundle.resources.n===prefix+output.toString('base64'));assert.ok(bundle.resources.n===url);
+    results[name]=boot.bundle.resources.n;
+    assert.ok(bundle.resources.n===url);
   }
+  assert.equal(results.legacy,url);
+  assert.equal(results.default,results.lightweight);
+  assert.match(results.lightweight,/^data:image\/(png|webp);base64,/);
+  assert.match(results.lossless,/^data:image\/(png|webp);base64,/);
+  assert.ok(results.lightweight.length<url.length);
+  assert.ok(results.lossless.length<url.length);
+  assert.ok(results.lightweight.length<=results.lossless.length);
+});
+test('禁用 cwebp 时自动回退到纯 JS 并行 PNG 压缩并保留完全等价结果',()=>{
+  const moduleURL=new URL('../runtime/share-images.mjs',import.meta.url);
+  const pngURL=new URL('../runtime/share-png.mjs',import.meta.url);
+  const script=`import fs from 'node:fs';import {optimizeShareImages} from ${JSON.stringify(moduleURL.href)};import {optimizePng} from ${JSON.stringify(pngURL.href)};
+    const url=fs.readFileSync(0,'utf8'),buf=Buffer.from(url.slice('data:image/png;base64,'.length),'base64');
+    const expected='data:image/png;base64,'+optimizePng(buf,{lightweight:true}).toString('base64');
+    const section={image:url};await optimizeShareImages([section],true);
+    if(section.image!==expected)process.exitCode=1;`;
+  const result=spawnSync(process.execPath,['--input-type=module','--eval',script],{
+    env:{...process.env,YUANXING_DISABLE_CWEBP:'1',YUANXING_NO_DISK_CACHE:'1'},input:prefix+sample().toString('base64'),encoding:'utf8'
+  });
+  assert.equal(result.status,0,result.stderr);
 });
 
 test('工作台自动重载时，依赖通告不能代替图片压缩结果',()=>{

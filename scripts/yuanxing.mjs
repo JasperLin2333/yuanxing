@@ -23,10 +23,12 @@ node scripts/yuanxing.mjs updates list --root <目录> [--json]
 node scripts/yuanxing.mjs locate --root <目录> [--query 关键词或页面标识] [--module 模块标识] [--limit 6] [--json]
 node scripts/yuanxing.mjs design-clean --input <设计导出.json> [--out <清洗结果.json>] [--tokens] [--styles]
 node scripts/yuanxing.mjs check --root <目录>
+node scripts/yuanxing.mjs check --root <目录> --connections [--module 模块标识] [--json]
 node scripts/yuanxing.mjs serve --root <目录> [--port 4318] [--open]
 node scripts/yuanxing.mjs export --root <目录> --view review|prototype|document [--module 标识] [--flow 标识] [--out 文件.html] [--replace] [--lossless | --lightweight | --legacy-data]
 
---rect 使用 0～1 的相对坐标。只表达画布关系时使用 --diagram。
+--rect 使用 0～1 的相对坐标。普通返回等页面内导航加 --navigation。仅画布关系用 --diagram --label 操作或条件。
+check --connections 只读核对画布连线与待确认的业务关系，不构建资源。
 HTML 支持本地 CSS、图片和普通 JavaScript；外部服务与工程模块需先适配。
 serve / open / desktop / export / check 可加 --extension <扩展目录>、--builder <项目内Python脚本>、--validator <项目内校验脚本>。
 设计迭代用 open --reuse：仅新启动服务时开页，已有工作台只复用；手动重新打开用 open，不带 --reuse。
@@ -36,7 +38,7 @@ function options(args){
   const result={_:[]};
   for(let i=0;i<args.length;i++){
     const value=args[i];if(!value.startsWith('--')){result._.push(value);continue;}
-    const key=value.slice(2);if(['open','replace','diagram','json','reuse','no-browser','legacy-data','lightweight','lossless','tokens','styles'].includes(key))result[key]=true;
+    const key=value.slice(2);if(['open','replace','diagram','navigation','connections','json','reuse','no-browser','legacy-data','lightweight','lossless','tokens','styles'].includes(key))result[key]=true;
     else{if(!args[i+1]||args[i+1].startsWith('--'))throw new Error(`缺少 --${key} 的值`);result[key]=args[++i];}
   }return result;
 }
@@ -56,6 +58,79 @@ function today(){const date=new Date();return `${date.getFullYear()}-${String(da
 function calendarDate(value){
   const valid=/^\d{4}-\d{2}-\d{2}$/.test(value)&&new Date(value+'T00:00:00Z').toISOString().slice(0,10)===value;
   if(!valid)throw new Error('日期应为有效的 YYYY-MM-DD');return value;
+}
+
+export function formatExportSummary(out,bytes,{lossless=false,legacy=false}={}){
+  const modeLabel=legacy?'兼容旧版':lossless?'原画质':'轻量';
+  const lines=[`已生成 ${out}（${modeLabel}，${(bytes/1_000_000).toFixed(2)} MB，${bytes} 字节）`];
+  if(bytes>=50_000_000){
+    lines.push('[注意] 文件已达或超过 50,000,000 字节，将超出 WorkBuddy 50 MB 预览上限；请排查重复图片/大体积资源，或改用默认轻量导出后重核字节数。');
+  }else if(bytes>=45_000_000){
+    lines.push('[注意] 文件接近 50 MB 预览上限，提交 WorkBuddy 预览前请留意余量或压缩大图资源。');
+  }
+  return lines.join('\n');
+}
+
+function bindingKey(edge){
+  const context=value=>Object.entries(value||{}).sort(([a],[b])=>a.localeCompare(b));
+  return JSON.stringify([edge.from,edge.to,edge.selector,edge.rect,context(edge.when),context(edge.setContext)]);
+}
+
+export async function checkConnections(model,moduleId){
+  const {moduleNodes,overviewEdges,connectionKey,routeConnections,canvasNodeWidth,canvasNodeHeight,isBranch}=await import('../runtime/core.mjs');
+  const {routingSegments,routingConflict}=await import('../runtime/routing.mjs');
+  const modules=model.modules.filter(m=>!moduleId||m.id===moduleId);
+  if(!modules.length)throw new Error('模块不存在');
+  const edges=overviewEdges(model),owners=new Map(model.edges.map(e=>[e.id,e]));
+  return modules.map(m=>{
+    const nodes=moduleNodes(model,m.id),byId=new Map(nodes.map(n=>[n.id,n])),groups=new Map(),issues=[];
+    for(const e of edges){
+      const a=byId.get(e.from),b=byId.get(e.to);if(!a||!b||a.reference&&b.reference)continue;
+      const key=connectionKey(e);
+      if(!groups.has(key))groups.set(key,[]);
+      groups.get(key).push(e);
+    }
+    const lines=routeConnections(nodes,[...groups.values()].map(g=>g[0]),{scope:'check:'+m.id});
+    const segments=[],report=(reason,...ids)=>issues.push({reason,edges:ids});
+    let crossings=0,overlaps=0;
+    for(const line of lines){
+      const group=groups.get(connectionKey(line.edge)),bindings=new Map();
+      if(group.length>1&&group.some(e=>e.diagram))report('同一节点对有额外示意线，核对是否重复',...group.map(e=>e.id));
+      for(const e of group){
+        const owner=owners.get(e.id);
+        if(e.diagram&&(e.selector||e.rect))report('示意线上的控件绑定不会执行',e.id);
+        if(!e.selector&&!e.rect&&!isBranch(line.from)&&!isBranch(line.to)&&
+          ![e.condition,e.label,e.summary,e.description,model.rules?.[e.rule]].some(v=>v&&String(v).trim()&&!/^(继续|下一步)$/.test(String(v).trim())))report('缺少操作、条件或关系说明，请核对依据',e.id);
+        if(/^(返回|取消|关闭|上一步|返回上一页)$/.test(String(e.label||'').trim()))report('确认是否为普通导航',e.id);
+        if(e.selector||e.rect){
+          const key=bindingKey(owner);
+          if(bindings.has(key))report('同一触发条件重复绑定',bindings.get(key),e.id);
+          bindings.set(key,e.id);
+        }
+      }
+      const {edge,route}=line,id=edge.id;
+      if(edge.lineType==='curve'||edge.lineType==='straight'&&line.start[0]!==line.end[0]&&line.start[1]!==line.end[1]){
+        report('非正交线，核对是否刻意保留，未计入折线冲突',id);continue;
+      }
+      if(route.repaired)report('保存的折点已失效，当前显示自动路径',id);
+      const parts=routingSegments(route.points);
+      if(parts.some(p=>nodes.some(n=>{
+        if(isBranch(n))return false;
+        const lo=p.axis?n.y:n.x,k=p.axis?n.x:n.y;
+        return p.hi>lo&&p.lo<lo+(p.axis?canvasNodeHeight(n):canvasNodeWidth(n))&&p.k>k&&p.k<k+(p.axis?canvasNodeWidth(n):canvasNodeHeight(n));
+      })))report('折线穿过卡片',id);
+      for(const p of parts)for(const q of segments){
+        const conflict=routingConflict(p,q);
+        if(conflict<0){crossings++;report('交叉',q.id,id);}
+        else if(conflict>0){
+          overlaps++;
+          if(conflict>=60)report('共线较长，核对是否为共用分支',q.id,id);
+        }
+      }
+      for(const p of parts)segments.push({...p,id});
+    }
+    return {module:m.id,title:m.title,visible:lines.length,crossings,overlaps,issues};
+  });
 }
 
 export async function run(args,{sessionToken}={}){
@@ -140,11 +215,21 @@ export async function run(args,{sessionToken}={}){
   }
   const root=path.resolve(required(flags,'root'));
   const {createStore,standalone,serve,safePath}=await import('../runtime/server.mjs');
-  const {validate,exportIssues}=await import('../runtime/core.mjs');
+  const {validate,exportIssues,overviewEdges,connectionKey}=await import('../runtime/core.mjs');
   const store=await createStore(root,{builder:flags.builder,validator:flags.validator,extension:flags.extension});
   if(command==='serve'){
     const port=Number(flags.port||4318);if(!Number.isInteger(port)||port<1||port>65535)throw new Error('端口应为 1～65535');
     await serve(root,{port,open:!!flags.open,builder:flags.builder,validator:flags.validator,extension:flags.extension,sessionToken});return;
+  }
+  if(command==='check'&&flags.connections){
+    const {model}=await store.readModel(),errors=validate(model);if(errors.length)throw new Error(errors.join('；'));
+    const results=await checkConnections(model,flags.module);
+    if(flags.json)console.log(JSON.stringify(results,null,2));
+    else for(const r of results){
+      console.log(r.title+' ['+r.module+'] '+r.visible+' 条可见连线，'+r.crossings+' 处交叉，'+r.overlaps+' 对线段部分重合（含共用分支）');
+      for(const issue of r.issues)console.log('  '+issue.reason+' · '+issue.edges.join(' / '));
+    }
+    return results;
   }
   if(command==='check'){
     await store.check();const bundle=await store.load(),errors=exportIssues(bundle.model);if(errors.length)throw new Error(errors.join('；'));
@@ -163,7 +248,8 @@ export async function run(args,{sessionToken}={}){
     if(await exists(out)){const stat=await fs.lstat(out);if(stat.isSymbolicLink()||!stat.isFile()||!flags.replace)throw new Error('输出已存在；确认是生成文件后使用 --replace');}
     const html=await standalone(bundle,{module:flags.module,entryModule:flags.module,view,flow:flags.flow,legacy:!!flags['legacy-data'],lightweight:!flags.lossless,extension:store.extension});
     await fs.mkdir(path.dirname(out),{recursive:true});await fs.writeFile(out,html,{flag:flags.replace?'w':'wx'});
-    const bytes=Buffer.byteLength(html);console.log(`已生成 ${out}（${(bytes/1_000_000).toFixed(2)} MB，${bytes} 字节）`);return;
+    console.log(formatExportSummary(out,Buffer.byteLength(html),{lossless:!!flags.lossless,legacy:!!flags['legacy-data']}));
+    return;
   }
   if(command==='apply'){
     const baseRaw=await fs.readFile(path.resolve(required(flags,'base')),'utf8'),base=JSON.parse(baseRaw),next=JSON.parse(await fs.readFile(path.resolve(required(flags,'model')),'utf8'));
@@ -212,8 +298,15 @@ export async function run(args,{sessionToken}={}){
   }
   if(command==='connect'){
     const from=required(flags,'from'),to=required(flags,'to');if(!flags.selector&&!flags.rect&&!flags.diagram)throw new Error('可操作跳转需指定 --selector 或 --rect；画布关系使用 --diagram');
-    const edge={id:identifier(flags.id||'edge-'+randomUUID()),from,to,label:flags.label||'继续',...(flags.diagram?{diagram:true}:{}),...(flags.selector?{selector:flags.selector}:{}),...(flags.rect?{rect:flags.rect.split(',').map(Number)}:{}),...(flags.when?{when:JSON.parse(flags.when)}:{}),...(flags.set?{setContext:JSON.parse(flags.set)}:{})};
+    if(flags.diagram&&(flags.navigation||flags.selector||flags.rect))throw new Error('示意线不能同时指定导航或控件绑定');
+    const edge={id:identifier(flags.id||'edge-'+randomUUID()),from,to,label:flags.label||'继续',...(flags.navigation?{navigation:true}:{}),...(flags.diagram?{diagram:true}:{}),...(flags.selector?{selector:flags.selector}:{}),...(flags.rect?{rect:flags.rect.split(',').map(Number)}:{}),...(flags.when?{when:JSON.parse(flags.when)}:{}),...(flags.set?{setContext:JSON.parse(flags.set)}:{})};
     if(flags.rect){const source=model.nodes.find(n=>n.id===from);if(source?.kind==='image')edge.imagePath=source.path;}
+    if(flags.diagram){
+      const visible=overviewEdges({...model,edges:[edge]})[0];
+      if(from===to)throw new Error('画布连线需要两个不同节点');
+      if(visible&&overviewEdges(model).some(e=>connectionKey(e)===connectionKey(visible)))throw new Error('这两个节点已有连线。返回操作请绑定实际控件。');
+      if(!String(flags.label||'').trim()||/^(继续|下一步)$/.test(flags.label.trim()))throw new Error('请用 --label 说明示意线对应的操作或条件');
+    }else if(model.edges.some(e=>!e.diagram&&bindingKey(e)===bindingKey(edge)))throw new Error('相同操作和条件已绑定到该页面');
     model.edges.push(edge);const errors=validate(model);if(errors.length)throw new Error(errors.join('；'));await store.save(model,revision,base);console.log(`已连接 ${from} → ${to}`);return;
   }
   throw new Error(`未知命令：${command}`);

@@ -56,6 +56,10 @@ function fixture(){
     removeAttribute(key){delete this.attrs[key];}
     hasAttribute(key){return Object.hasOwn(this.attrs,key);}
     scrollTo(){}
+    showModal(){this.open=true;}
+    close(){this.open=false;}
+    focus(){}
+    get firstElementChild(){return this.children[0];}
     matches(selector){return selector.split(',').some(part=>{part=part.trim();return part==='[data-source-line]'?this.hasAttribute('data-source-line'):part.toUpperCase()===this.tagName;});}
     insertBefore(node,reference){node.remove();const index=reference?this.childNodes.indexOf(reference):this.childNodes.length;assert(index>=0);this.childNodes.splice(index,0,node);node.parentNode=this;return node;}
     append(...nodes){for(const node of nodes)this.insertBefore(node,null);}
@@ -86,6 +90,23 @@ function fixture(){
   }
   return {doc,Element,el,text,select};
 }
+
+test('多级编号与子项独立回写，列表缩进及下一段保持原样',()=>{
+  const {el}=fixture(),root=el('div');
+  const raw='1. **权限**\n   - 允许查询\n   - 禁止修改\n     1. 数据范围\n2. 更新入口\n\n下一段';
+  root.innerHTML=markdown(raw,{},{sourceLines:true});
+  const fields=root.querySelectorAll('[data-source-line]');
+  assert.deepEqual(fields.map(x=>x.dataset.sourceLine),['0','1','2','3','4','6']);
+  assert.equal(readDescription(fields[0]),'**权限**');
+  assert.equal(readDescription(fields[2]),'禁止修改');
+  assert.equal(readDescription(root),raw);
+  for(const index of [0,2,3]){
+    const before=readDescription(fields[index]);
+    assert.equal(patchDocumentSource(raw,{},{line:index,before,value:'新规则'}).text,raw.replace(before,'新规则'));
+  }
+  assert.throws(()=>patchDocumentSource(raw,{},{line:0,before:'**权限**',value:'',removeLine:true}),/子项/);
+  assert.match(markdown('3. 条件\n   - 通过\n4. 结果\n|列|'),/<ol start="3"><li>条件<ul><li>通过<\/li><\/ul><\/li><li>结果<\/li><\/ol><table>/);
+});
 
 test('重点说明可作为安全的 Markdown 行内标记显示，其他 HTML 仍转义',()=>{
   const source='普通 <span style="color:#d92d20">**重点**及`规则`</span> <img src=x onerror=alert(1)>';
@@ -251,4 +272,119 @@ test('工作台引用正文标红与取消重点不写回源文档，编辑文�
   await view.flush();
   assert.equal(saveCalls.length,2);
   assert.equal(saveCalls[1].value,'**旧重点**补充说明');
+});
+
+test('章节内按标题穿插原型、并排调宽、折叠与离线阅读均保留原始行号',async t=>{
+  const {doc,el}=fixture();
+  const globals={document:globalThis.document,window:globalThis.window,requestAnimationFrame:globalThis.requestAnimationFrame,cancelAnimationFrame:globalThis.cancelAnimationFrame};
+  Object.assign(globalThis,{document:doc,window:{addEventListener(){},removeEventListener(){}},requestAnimationFrame:()=>1,cancelAnimationFrame(){}});
+  t.after(()=>Object.assign(globalThis,globals));
+  const source={id:'rules',type:'source',path:'需求.md',section:'客户',folded:['补充规则']};
+  const m={nodes:[{id:'page',kind:'html',title:'客户页'}],modules:[],edges:[],document:{version:1,blocks:[source]}};
+  const raw='## 客户\n\n默认展示全部客户\n### 1 搜索\n- 输入名称\n- 清空后恢复\n**补充规则**\n条件甲\n### 2 排序\n最近更新优先';
+  const key=documentSourceKey(source),bundle={documentSources:{[key]:raw}},saved=[];
+  const root=el('div'),host={root,model:()=>m,bundle:()=>bundle,sourceMarkdown:v=>markdown(v,{},{sourceLines:true}),mountPrototype:()=>({}),read:readDescription,
+    changeStructure:fn=>{fn(m);view.render();},saveSource:async c=>{saved.push(c);return {beforeVersions:{},keyChanges:{},documentSourceVersions:{}};}};
+  const view=createDocumentView(host);view.enter();
+  // 编辑端选择默认状态必须明确操作，普通展开不写入。
+  const pin=()=>root.querySelectorAll('.doc-arrange').find(b=>b.textContent==='取消默认收起');
+  pin().onclick();assert.equal(m.document.blocks[0].folded,undefined);
+  root.querySelectorAll('.doc-arrange').filter(b=>b.textContent==='默认收起')[2].onclick();
+  assert.deepEqual(m.document.blocks[0].folded,['补充规则']);
+  doc.body=el('body');
+  root.querySelectorAll('.doc-insert')[1].onclick();
+  assert.equal(doc.body.querySelectorAll('.doc-picker-item').length,1);
+  doc.body.querySelector('.doc-picker-submit').onclick();
+  assert.equal(m.document.blocks[1].placement.after,'1 搜索');
+  assert.equal(root.querySelectorAll('.doc-prototype').length,1);
+  assert.match(root.textContent,/1 搜索[\s\S]*客户页[\s\S]*输入名称/);
+  const click=text=>root.querySelectorAll('.doc-arrange').find(b=>b.textContent===text).onclick();
+  click('与下文并排');
+  assert.equal(root.querySelector('.doc-inline-grid').style.gridTemplateColumns,'50fr 50fr');
+  root.querySelector('.doc-divider').onkeydown({key:'ArrowLeft',preventDefault(){},stopPropagation(){}});
+  assert.equal(m.document.blocks[1].placement.width,48);
+  const divider=root.querySelector('.doc-divider'),grid=root.querySelector('.doc-inline-grid');
+  grid.getBoundingClientRect=()=>({width:800});
+  divider.setPointerCapture=()=>{};divider.hasPointerCapture=()=>false;
+  const pointer={button:0,pointerId:1,clientX:100,preventDefault(){},stopPropagation(){}};
+  divider.onpointerdown(pointer);divider.onpointermove({...pointer,clientX:180});
+  assert.equal(grid.style.gridTemplateColumns,'58fr 42fr');
+  divider.onpointercancel();assert.equal(grid.style.gridTemplateColumns,'48fr 52fr');
+  assert.equal(m.document.blocks[1].placement.width,48);
+  const details=root.querySelectorAll('.doc-rules')[2];assert.equal(details.hidden,true);
+  root.querySelectorAll('.doc-fold')[2].onclick();assert.equal(details.hidden,false);
+  const editor=details.querySelector('[data-source-line]');assert.equal(editor.textContent,'条件甲');
+  editor.textContent='条件乙';editor.oninput();await view.flush();assert.equal(saved[0].line,7);
+  view.leave();
+  const offline=createDocumentView({...host,readonly:true});offline.enter();
+  assert.equal(root.querySelector('.doc-insert'),null);assert.equal(root.querySelector('.doc-arrange'),null);
+  assert.equal(root.querySelector('.doc-inline-grid').style.gridTemplateColumns,'48fr 52fr');
+  assert.equal(root.querySelectorAll('.doc-rules')[2].hidden,true);
+  offline.leave();
+  bundle.documentSources[key]=raw+'\n### 1 搜索\n重复标题';
+  view.enter();assert(root.querySelector('.doc-anchor-warning'));assert.equal(root.querySelectorAll('.doc-prototype').length,1);
+  view.leave();
+});
+
+test('拖动原型落在标题与正文之间只改变文档编排，取消拖动不写入',t=>{
+  const {doc,el}=fixture();
+  const globals={document:globalThis.document,window:globalThis.window,requestAnimationFrame:globalThis.requestAnimationFrame,cancelAnimationFrame:globalThis.cancelAnimationFrame};
+  Object.assign(globalThis,{document:doc,window:{addEventListener(){},removeEventListener(){}},requestAnimationFrame:()=>1,cancelAnimationFrame(){}});
+  t.after(()=>Object.assign(globalThis,globals));
+  const source={id:'s',type:'source',path:'需求.md',section:'列表'},page={id:'p',type:'prototype',node:'one'};
+  const model={document:{version:1,blocks:[source,page]},nodes:[{id:'one',kind:'html',title:'列表'}],edges:[],modules:[]};
+  const root=el('div'),raw='## 列表\n输入关键字',bundle={documentSources:{[documentSourceKey(source)]:raw}};
+  let writes=0;
+  const view=createDocumentView({root,model:()=>model,bundle:()=>bundle,mountPrototype:()=>({}),sourceMarkdown:v=>markdown(v,{},{sourceLines:true}),
+    changeStructure:fn=>{writes++;fn(model);view.render();}});
+  view.enter();doc.body=el('body');
+  const box=root.querySelector('.doc-block-list'),article=box.children[0],handle=root.querySelector('.doc-move');
+  const items=article.querySelectorAll('[data-source-line]');
+  root.getBoundingClientRect=()=>({top:0,bottom:800});
+  box.getBoundingClientRect=()=>({left:20,width:600,bottom:600});
+  article.getBoundingClientRect=()=>({top:50,bottom:210});
+  items.forEach((item,i)=>{item.closest=()=>null;item.getBoundingClientRect=()=>({top:60+i*80,bottom:90+i*80});});
+  article.querySelectorAll=()=>items;
+  doc.elementFromPoint=()=>({closest:()=>box});
+  handle.setPointerCapture=()=>{};handle.hasPointerCapture=()=>false;
+  const event={button:0,pointerId:1,clientX:100,clientY:300,preventDefault(){},stopPropagation(){}};
+  handle.onpointerdown(event);handle.onpointermove({...event,clientY:105});handle.onpointercancel();
+  assert.equal(writes,0);assert.equal(doc.body.children.length,0);
+  handle.onpointerdown(event);handle.onpointermove({...event,clientY:105});handle.onpointerup({...event,clientY:105});
+  assert.equal(writes,1);assert.deepEqual(model.document.blocks[1].placement,{source:'s',after:'列表'});
+  assert.equal(bundle.documentSources[documentSourceKey(source)],raw);view.leave();
+});
+
+test('原型选择器搜索、点选弹窗、取消、更换为整页仅更新一处引用',t=>{
+  const {doc,el}=fixture(),previous={document:globalThis.document,window:globalThis.window,requestAnimationFrame:globalThis.requestAnimationFrame,cancelAnimationFrame:globalThis.cancelAnimationFrame};
+  Object.assign(globalThis,{document:doc,window:{addEventListener(){},removeEventListener(){}},requestAnimationFrame:()=>1,cancelAnimationFrame(){}});
+  t.after(()=>Object.assign(globalThis,previous));doc.body=el('body');
+  const nodes=[{id:'one',title:'列表'},{id:'two',title:'编辑弹窗'},{id:'trash',deleted:true,title:'废弃'}].map(n=>({...n,width:1200,height:800,module:'m',kind:'html'}));
+  const before=JSON.stringify(nodes),page={id:'p',node:'one',type:'prototype',frameScale:.8};
+  const m={modules:[{id:'m',title:'客户'}],nodes,edges:[],document:{version:1,blocks:[page,{...page,id:'p2'}]}};
+  let writes=0,disposed=0;
+  const root=el('div'),view=createDocumentView({root,model:()=>m,bundle:()=>({}),changeStructure:fn=>{writes++;fn(m);view.render();},
+    mountPrototype(n,viewport,b,config){
+      if(!config.inspect)return {};
+      const stage=el('div'),frame=el('iframe');stage.className='doc-prototype-stage';stage.append(frame);viewport.append(stage);
+      frame.getBoundingClientRect=()=>({left:20,top:60,right:620,bottom:460,width:600,height:400});
+      return {dispose(){disposed++;},probe(q){
+        assert.equal(q.x,400);assert.equal(q.y,200);
+        config.onComponents([{label:'按钮',selector:'#yes',rect:[400,200,40,30]},{modal:true,label:'弹窗',selector:'#panel',rect:[200,120,500,420]}],q);
+      }};
+    }});
+  view.enter();
+  const open=()=>root.querySelector('.doc-scope').onclick(),get=key=>doc.body.querySelector('.doc-picker-'+key);
+  open();assert.equal(doc.body.querySelectorAll('.doc-picker-item').length,2);
+  get('close').onclick();assert.equal(writes,0);
+  open();const input=get('search');input.value='不存在';input.oninput();assert(get('submit').disabled);
+  input.value='编辑';input.oninput();assert(!get('submit').disabled);
+  assert.equal(get('item').dataset.node,'two');
+  get('preview').onclick({clientX:220,clientY:160});
+  assert.equal(get('highlight').style.width,'250px');assert.equal(writes,0);
+  get('submit').onclick();assert.equal(writes,1);assert.equal(m.document.blocks[0].selector,'#panel');
+  assert.equal(m.document.blocks[0].node,'two');assert.equal(m.document.blocks[0].frameScale,.8);assert(!m.document.blocks[1].selector);
+  open();get('chip').onclick();get('submit').onclick();assert.equal(writes,2);
+  assert.equal(m.document.blocks[0].selector,undefined);assert.equal(JSON.stringify(nodes),before);
+  assert.equal(doc.body.children.length,0);assert.equal(disposed,4);view.leave();
 });

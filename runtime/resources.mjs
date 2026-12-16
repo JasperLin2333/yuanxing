@@ -6,13 +6,14 @@ export async function readDataURL(file,mime){
   return `data:${mime};base64,${(await fs.readFile(file)).toString('base64')}`;
 }
 
-export async function inlineHTML(html, file, root, readAsset=readDataURL) {
+export async function inlineHTML(html, file, root, readAsset=readDataURL, onDependency=null) {
   const canonicalRoot = await fs.realpath(root);
   async function local(value, from) {
     if (/^(?:data:|#)/i.test(value)) return null;
     if (/^(?:[a-z][\w+.-]*:|\/\/|\/)/i.test(value)) throw new Error(`原型资源需保存在项目内：${value}`);
     const target = await fs.realpath(path.resolve(path.dirname(from), decodeURIComponent(value.split(/[?#]/)[0])));
     if (target !== canonicalRoot && !target.startsWith(canonicalRoot + path.sep)) throw new Error(`资源路径越界：${value}`);
+    await onDependency?.(target);
     return target;
   }
   async function dataURL(value, from) {

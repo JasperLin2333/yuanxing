@@ -36,7 +36,7 @@ test('障碍移开或删除后恢复自动直连，同端点的手调绕行保�
   }
 });
 
-test('同侧多条线允许交叉，不换端口，独立计算与批量计算结果相同',()=>{
+test('相同端点操作共用路径，跨过中间卡片时可自动换边',()=>{
   clearRoutingSessions();const nodes=[page('home',60,1180,375,812),page('picker',600,1180,375,812),page('filled',1140,1180,375,812)];
   const edges=[['open','home','picker'],['close','picker','home'],['sales','picker','home'],['opportunity','picker','home'],['submit','home','filled']].map(([id,from,to])=>({id,from,to}));
   const lines=routeConnections(nodes,edges,{scope:'mixed-directions'});assert.ok(lines.every(l=>l.route.engine==='feishu'));clearNodes(lines,nodes);for(const l of lines){assert.deepEqual(l.start,connectionPoint(l.from,l.fromSide));assert.deepEqual(l.end,connectionPoint(l.to,l.toSide));}
@@ -50,7 +50,7 @@ test('手调折点保留，刷新与撤销后仍能重算其他路径',()=>{
 });
 
 test('普通离线工作台独立计算连线，路径与编辑端一致',async()=>{
-  const model={version:1,title:'离线',entryModule:'flow',modules:[{id:'flow',title:'流程'}],nodes:[page('a',60,60),page('b',700,60)],edges:[{id:'ab',from:'a',to:'b'}],annotations:[]};
+  const model={version:1,title:'离线',entryModule:'flow',modules:[{id:'flow',title:'流程'}],nodes:[page('a',0,0),page('b',530,380),page('c',1060,380)],edges:[{id:'ab',from:'a',to:'b',fromSide:'bottom',toSide:'top'},{id:'ac',from:'a',to:'c',fromSide:'right',toSide:'top'}],annotations:[]};
   const html=await standalone({model,resources:{},fragments:{},images:{}});assert.ok(!/<script[^>]+src=/.test(html));assert.ok(!html.includes("Eclipse Public License"));assert.doesNotMatch(html,/GNU LESSER GENERAL PUBLIC LICENSE/);
   const scripts=[...html.split('<script type="module">')[0].matchAll(/<script(?![^>]*type="(?:text\/plain|application\/json)")[^>]*>([\s\S]*?)<\/script>/g)].map(m=>m[1]);
   const context=vm.createContext({console,setTimeout,clearTimeout,URL,performance,document:{}});vm.runInContext('globalThis.window=globalThis;globalThis.self=globalThis;',context);for(const code of scripts)vm.runInContext(code,context);
@@ -196,4 +196,29 @@ test('跨线自动生成平滑半圆跳弧并合并邻近交叉，线型/箭头�
   assert.equal(reverseConnection(m,'bbr'),null);
   m.edges[0].lineStyle='dotted';m.edges[0].arrow='double';
   const bad=validate(m).join(',');assert.match(bad,/连线线型不正确/);assert.match(bad,/连线箭头不正确/);
+});
+
+test('相邻分支错开平行通道，保留指定端口，移除邻线后恢复，预览与落线一致',async()=>{
+  const {previewConnection}=await import('./core.mjs');
+  const nodes=[page('a',0,0),page('b',530,380),page('c',1060,380),page('d',530,0)];
+  const edges=[{id:'ab',from:'a',to:'b',fromSide:'bottom',toSide:'top'},{id:'ac',from:'a',to:'c',fromSide:'right',toSide:'top'}];
+  const before=clone({nodes,edges}),run=es=>routeConnections(nodes,es,{scope:'siblings'});
+  const alone=run([edges[1]])[0],first=run([edges[0]]),preview=previewConnection(nodes,nodes[0],'right',nodes[2],'top',{existing:first});
+  const [a,b]=run(edges);clearNodes([a,b],nodes);
+  assert(b.route.points[2][1]<a.route.points[1][1]);
+  assert.deepEqual(b.route.points,preview.route.points);assert.notDeepEqual(b.route.points,alone.route.points);
+  assert.deepEqual([b.fromSide,b.toSide],['right','top']);
+  assert.deepEqual(run([edges[1]])[0].route.points,alone.route.points);
+  assert.deepEqual({nodes,edges},before);
+});
+
+test('自由端口优先少折弯，手调折点与明确指定的线型保持原样',()=>{
+  const nodes=[page('a',0,0),page('b',700,500)];
+  const edge={id:'e',from:'a',to:'b'},line=routeConnections(nodes,[edge])[0];
+  assert.equal(line.route.points.length,3);clearNodes([line],nodes);
+  for(const lineType of ['curve','straight']){
+    const styled=routeConnections(nodes,[{...edge,lineType}])[0];assert.equal(styled.route.lineType,lineType);
+  }
+  const manual={...edge,fromSide:'right',toSide:'left',waypoints:[[510,145],[510,645]]};
+  assert.deepEqual(routeConnections(nodes,[manual])[0].route.points.slice(1,-1),manual.waypoints);
 });
