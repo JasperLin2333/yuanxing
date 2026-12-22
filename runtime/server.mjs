@@ -15,7 +15,7 @@ import {offlineRouting,offlineDocument,offlineCore,offlineLibrary,offlineApp,off
 import {launchIdentity} from './launcher.mjs';
 import {safePath} from './paths.mjs';
 export {safePath} from './paths.mjs';
-import {documentSourceBlocks,documentSourceKey,documentSourceRange,extractDocumentSource,patchDocumentSource,updateDocumentAnchors,walkDocument} from './document.mjs';
+import {documentReferenceIssues,documentSourceBlocks,documentSourceKey,documentSourceRange,extractDocumentSource,patchDocumentSource,updateDocumentAnchors,walkDocument} from './document.mjs';
 import {clone,migrateNodeState,isDeletedNode,validate,exportSubset,expandHTML,importManifest,exportIssues,descriptionImagePaths,removeNodes,mergeProject} from './core.mjs';
 const exec=promisify(execFile),tool=path.dirname(fileURLToPath(import.meta.url));
 const sha=value=>createHash('sha256').update(value).digest('hex');
@@ -149,6 +149,17 @@ export async function createStore(root,{builder,validator,extension}={}){
       entry.sections.set(key,section);
     }
     return {file,section};
+  }
+  async function checkReferences(model,options){
+    const sources={},files=new Map();
+    for(const block of documentSourceBlocks(model)){
+      const key=documentSourceKey(block);
+      if(!files.has(block.path))files.set(block.path,await readMarkdownCached(await safePath(root,block.path)));
+      const entry=files.get(block.path);
+      sources[key]=entry.sections.get(key)?.text??extractDocumentSource(entry.text,block.section,block.omitHeading);
+    }
+    const issues=documentReferenceIssues(model,sources,options);
+    if(issues.length)throw new Error(issues.join('；'));
   }
   const renderInputs=model=>model.nodes.filter(n=>n.kind!=='note').map(n=>({
     id:n.id,path:n.path,render:n.render,
@@ -350,7 +361,7 @@ export async function createStore(root,{builder,validator,extension}={}){
       return await operation();
     }finally{await lock.close();await fs.rm(modelFile+'.lock',{force:true});}
   });}
-  async function save(model,revision,baseModel){model=migrateNodeState(model);if(baseModel)baseModel=migrateNodeState(baseModel);assertModel(model);return withProjectLock(async()=>{
+  async function save(model,revision,baseModel,syncTitle,{checkImportant=false}={}){model=migrateNodeState(model);if(baseModel)baseModel=migrateNodeState(baseModel);assertModel(model);return withProjectLock(async()=>{
       const actual=await readModel();let next=model;
       if(actual.revision!==revision){
         if(!baseModel)assertRevision(actual,revision,true);
@@ -358,10 +369,18 @@ export async function createStore(root,{builder,validator,extension}={}){
         if(merged.conflicts.length||issues.length){const error=new Error('同一内容被同时修改，双方修改均已保留。');Object.assign(error,{status:409,details:{revision:actual.revision,model:actual.model,conflicts:merged.conflicts.length?merged.conflicts:issues}});throw error;}
         next=merged.model;
       }
-      assertModel(next);await materializeCopies(next);
-      const saved=sha(JSON.stringify(next,null,2)+'\n')===actual.revision?{revision:actual.revision}:await writeModel(next,actual.revision);
+      assertModel(next);
+      // 输入中的重点样式先存入编排，再写正文。两者一致性在检查与导出时核对。
+      await checkReferences(next,{checkImportant});
+      await materializeCopies(next);
+      const persist=()=>writeModel(next,actual.revision);
+      let saved;
+      if(syncTitle&&next.title!==actual.model.title){
+        saved=await syncTitle(next.title,persist,rev=>writeModel(actual.model,rev));
+      }else saved=sha(JSON.stringify(next,null,2)+'\n')===actual.revision?{revision:actual.revision}:await persist();
       return {...saved,model:next};
   });}
+  const deletedLines=new Map();
   async function saveDocumentSource(change){return withProjectLock(async()=>{
     const conflict=()=>Object.assign(new Error('这段需求已在别处修改，当前输入已保留，请让 AI 合并。'),{status:409});
     const actual=await readModel(),block=documentSourceBlocks(actual.model).find(item=>item.id===change.id);
@@ -371,7 +390,14 @@ export async function createStore(root,{builder,validator,extension}={}){
     const aliases=new Map();
     for(const match of selected.matchAll(/`[^`]*`|!\[[^\]\n]*\]\(([^)\n]+)\)/g))if(match[1]){const relative=path.posix.normalize(path.posix.join(path.posix.dirname(block.path),match[1]));aliases.set('assets/source-'+sha(relative).slice(0,20)+path.extname(relative).toLowerCase(),match[1]);}
     const restore=value=>typeof value==='string'?value.replace(/!\[([^\]\n]*)\]\(([^)\n]+)\)/g,(all,alt,url)=>aliases.has(url)?`![${alt}](${aliases.get(url)})`:all):value;
-    const patched=patchDocumentSource(original,block,{...change,before:restore(change.before),value:restore(change.value)}),next=clone(actual.model),beforeVersions={},documentSources={},documentSourceVersions={},documentImagePaths={},keyChanges={};
+    let restored;
+    if(change.restoreToken){
+      const record=deletedLines.get(change.restoreToken);
+      if(!record||record.file!==file||record.hash!==sha(original)||record.id!==change.id)throw conflict();
+      const lines=original.split('\n');lines.splice(record.index,0,record.raw);
+      restored={text:lines.join('\n')};
+    }
+    const patched=restored||patchDocumentSource(original,block,{...change,before:restore(change.before),value:restore(change.value)}),next=clone(actual.model),beforeVersions={},documentSources={},documentSourceVersions={},documentImagePaths={},keyChanges={};
     const prior=documentSourceBlocks(actual.model).filter(item=>item.path===block.path),after=documentSourceBlocks(next).filter(item=>item.path===block.path);
     const previousStarts={},previousTexts={},sourceLineShifts={};
     for(const item of prior){
@@ -383,7 +409,7 @@ export async function createStore(root,{builder,validator,extension}={}){
       const key=documentSourceKey(item);keyChanges[oldKey]=key;
       const range=documentSourceRange(patched.text,item.section,item.omitHeading);
       const text=range.text;documentSourceVersions[key]=sha(text);
-      if(patched.removedLine===undefined){
+      if(!restored&&patched.removedLine===undefined){
         const relativeLine=previousStarts[change.key]+change.line-previousStarts[oldKey];
         if(relativeLine>=0&&text!==previousTexts[oldKey])updateDocumentAnchors(next,item,previousTexts[oldKey],text,relativeLine);
       }
@@ -400,6 +426,15 @@ export async function createStore(root,{builder,validator,extension}={}){
       }
       documentSources[key]=text.replace(/`[^`]*`|!\[[^\]\n]*\]\(([^)\n]+)\)/g,match=>replacements.get(match)||match);
     }
+    // 检查所有引用同一原文的区块，避免一个标题修改悄悄破坏另一处插图。
+    const affected=(model,refs)=>{
+      const ids=new Set(refs.map(b=>b.id)),blocks=[...refs];
+      walkDocument(model.document?.blocks,b=>{if(ids.has(b.placement?.source))blocks.push(b);});
+      return {document:{blocks}};
+    };
+    const existing=new Set(documentReferenceIssues(affected(actual.model,prior),previousTexts,{checkImportant:false}));
+    const issues=documentReferenceIssues(affected(next,after),documentSources,{checkImportant:false}).filter(issue=>!existing.has(issue));
+    if(issues.length)throw new Error('请先调整文档引用。'+issues.join('；'));
     const tmp=file+'.'+randomUUID()+'.tmp';let revision=actual.revision;
     try{
       await fs.writeFile(tmp,patched.text,{flag:'wx',mode:(await fs.stat(file)).mode});
@@ -408,7 +443,13 @@ export async function createStore(root,{builder,validator,extension}={}){
       try{if(JSON.stringify(next)!==JSON.stringify(actual.model))revision=(await writeModel(next,actual.revision)).revision;}
       catch(error){if(await fs.readFile(file,'utf8')===patched.text)await fs.writeFile(file,original);throw error;}
     }finally{await fs.rm(tmp,{force:true});}
-    return {model:next,revision,documentSources,documentSourceVersions,documentImagePaths,beforeVersions,keyChanges,sourceLineShifts};
+    if(restored)deletedLines.delete(change.restoreToken);
+    const restoreToken=patched.removedLine===undefined?null:randomUUID();
+    if(restoreToken){
+      deletedLines.set(restoreToken,{file,id:change.id,index:patched.removedLine,raw:original.split('\n')[patched.removedLine],hash:sha(patched.text)});
+      if(deletedLines.size>32)deletedLines.delete(deletedLines.keys().next().value);
+    }
+    return {model:next,revision,documentSources,documentSourceVersions,documentImagePaths,beforeVersions,keyChanges,sourceLineShifts,restoreToken};
   });}
   async function upload({type,data}){const allowed={'image/png':'png','image/jpeg':'jpg','image/webp':'webp'};if(!allowed[type]||typeof data!=='string'||!data.startsWith(`data:${type};base64,`))throw new Error('图片格式不支持');const bytes=Buffer.from(data.split(',')[1],'base64');const valid=type==='image/png'?bytes.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10])):type==='image/jpeg'?bytes[0]===255&&bytes[1]===216:bytes.subarray(0,4).toString()==='RIFF'&&bytes.subarray(8,12).toString()==='WEBP';if(!valid)throw new Error('图片内容不正确');await fs.mkdir(path.join(artifact,'assets'),{recursive:true});const relative=`assets/${randomUUID()}.${allowed[type]}`;await fs.writeFile(await safePath(artifact,relative,true),bytes,{flag:'wx'});return {path:relative};}
   async function importClipboard(input){
@@ -432,7 +473,7 @@ export async function createStore(root,{builder,validator,extension}={}){
     }catch(error){for(const relative of created)await fs.rm(path.join(artifact,relative),{force:true});throw error;}
   }
   async function check(){
-    const {model}=await readModel(),errors=validate(model);if(errors.length)throw new Error(errors.join('；'));if(!validator)return;
+    const {model}=await readModel(),errors=validate(model);if(errors.length)throw new Error(errors.join('；'));await checkReferences(model);if(!validator)return;
     const script=await safePath(root,validator),cache=projectExtension?.validationCache;
     if(!cache||path.normalize(cache.validator)!==path.normalize(validator)){await exec('python3',[script,'--validate'],{cwd:root,maxBuffer:2*1024*1024});return;}
     const prior=validationFlight;
@@ -480,8 +521,10 @@ export async function standalone(bundle,{module,entryModule,view='review',flow,e
     for(const rule of removedRules)if(!retainedRules.has(rule))delete source.rules?.[rule];
   }
   delete source.recyclePositions;
-  const model=exportSubset(source,module);if(entryModule&&model.modules.some(m=>m.id===entryModule))model.entryModule=entryModule;
-  const errors=exportIssues(model);if(errors.length)throw new Error(errors.join('；'));
+  const model=exportSubset(source,module);
+  if(view==='prototype'&&model.showPrototype===false)model.showPrototype=true;
+  if(entryModule&&model.modules.some(m=>m.id===entryModule))model.entryModule=entryModule;
+  const errors=[...exportIssues(model),...documentReferenceIssues(model,bundle.documentSources)];if(errors.length)throw new Error(errors.join('；'));
   const resources=Object.fromEntries(model.nodes.filter(n=>bundle.resources[n.id]).map(n=>[n.id,bundle.resources[n.id]]));
   const images={};for(const relative of descriptionImagePaths(model)){if(!bundle.images?.[relative])throw new Error(`说明图片未载入：${relative}`);images[relative]=bundle.images[relative];}
   const documentSources={},documentImagePaths={};for(const block of documentSourceBlocks(model)){const key=documentSourceKey(block),text=bundle.documentSources?.[key];if(text===undefined)throw new Error('需求正文未载入：'+block.path);documentSources[key]=text;documentImagePaths[key]=bundle.documentImagePaths?.[key]||{};for(const match of text.matchAll(/!\[[^\]\n]*\]\((assets\/[^)\n]+)\)/g)){if(!bundle.images?.[match[1]])throw new Error('需求正文图片未载入');images[match[1]]=bundle.images[match[1]];}}
@@ -531,7 +574,7 @@ async function readStaticAsset(filePath){
   return entry;
 }
 const eventStreams=Symbol('eventStreams');
-export function createHandler(store,token,{basePath="",projectId,projects,launcherIdentity}={}){
+export function createHandler(store,token,{basePath="",projectId,projects,launcherIdentity,syncTitle}={}){
   // 仅保留本项目最后一次完整的压缩响应。增量请求的资源清单属于各自标签页。
   let initialResponse=null;
   async function editorResponse(bundle,inventory,gzip){
@@ -622,7 +665,7 @@ export function createHandler(store,token,{basePath="",projectId,projects,launch
       return res.end(result);
     }
     if(req.method==='GET'&&url.pathname==='/api/project/status')return send(200,await store.status());
-    if(req.method==='PUT'&&url.pathname==='/api/project'){const data=await body(req);return send(200,await store.save(data.model,data.revision,data.baseModel));}
+    if(req.method==='PUT'&&url.pathname==='/api/project'){const data=await body(req);return send(200,await store.save(data.model,data.revision,data.baseModel,syncTitle));}
     if(req.method==='POST'&&url.pathname==='/api/image')return send(200,await store.upload(await body(req)));
     if(req.method==='POST'&&url.pathname==='/api/clipboard/import')return send(200,await store.importClipboard(await body(req)));
     if(['PUT','DELETE'].includes(req.method)&&url.pathname==='/api/document/source')return send(200,await store.saveDocumentSource({...await body(req),removeLine:req.method==='DELETE'}));

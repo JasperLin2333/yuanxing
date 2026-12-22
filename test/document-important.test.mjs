@@ -314,7 +314,9 @@ test('章节内按标题穿插原型、并排调宽、折叠与离线阅读均�
   const details=root.querySelectorAll('.doc-rules')[2];assert.equal(details.hidden,true);
   root.querySelectorAll('.doc-fold')[2].onclick();assert.equal(details.hidden,false);
   const editor=details.querySelector('[data-source-line]');assert.equal(editor.textContent,'条件甲');
-  editor.textContent='条件乙';editor.oninput();await view.flush();assert.equal(saved[0].line,7);
+  editor.textContent='条件乙';editor.oninput();const saving=view.flush();
+  editor.textContent='条件甲';editor.oninput();await saving;assert.equal(saved[0].line,7);
+  assert.deepEqual(saved.map(c=>[c.before,c.value]),[['条件甲','条件乙'],['条件乙','条件甲']]);
   view.leave();
   const offline=createDocumentView({...host,readonly:true});offline.enter();
   assert.equal(root.querySelector('.doc-insert'),null);assert.equal(root.querySelector('.doc-arrange'),null);
@@ -374,6 +376,9 @@ test('原型选择器搜索、点选弹窗、取消、更换为整页仅更新�
       }};
     }});
   view.enter();
+  const bar=root.querySelector('.doc-prototype-bar'),menu=bar.querySelector('.doc-ref-menu');
+  assert.equal(menu.children[0],bar.querySelector('.doc-scope'));
+  assert.equal([...bar.children].filter(c=>c.tagName==='BUTTON'&&!c.classList.contains('doc-move')).length,1);
   const open=()=>root.querySelector('.doc-scope').onclick(),get=key=>doc.body.querySelector('.doc-picker-'+key);
   open();assert.equal(doc.body.querySelectorAll('.doc-picker-item').length,2);
   get('close').onclick();assert.equal(writes,0);
@@ -387,4 +392,21 @@ test('原型选择器搜索、点选弹窗、取消、更换为整页仅更新�
   open();get('chip').onclick();get('submit').onclick();assert.equal(writes,2);
   assert.equal(m.document.blocks[0].selector,undefined);assert.equal(JSON.stringify(nodes),before);
   assert.equal(doc.body.children.length,0);assert.equal(disposed,4);view.leave();
+});
+
+test('项目和页面改名刷新继承标题，独立标题不受影响，清空恢复继承',t=>{
+  const {doc,el}=fixture();
+  const previous={document:globalThis.document,window:globalThis.window,requestAnimationFrame:globalThis.requestAnimationFrame,cancelAnimationFrame:globalThis.cancelAnimationFrame};
+  Object.assign(globalThis,{document:doc,window:{addEventListener(){},removeEventListener(){}},requestAnimationFrame:()=>1,cancelAnimationFrame(){}});
+  t.after(()=>Object.assign(globalThis,previous));
+  const page={id:'p',type:'prototype',node:'one'},model={title:'旧名',document:{version:1,blocks:[page]},nodes:[{id:'one',kind:'html',title:'列表'}],edges:[],modules:[]};
+  const root=el('div'),view=createDocumentView({root,model:()=>model,bundle:()=>({}),mountPrototype:()=>({}),changeText:fn=>fn(model)});
+  view.enter();
+  const heading=()=>root.querySelector('.doc-title'),label=()=>root.querySelector('.doc-prototype-bar').children[0];
+  model.title='新名';view.render();assert.equal(heading().textContent,'新名');
+  const set=(el,value)=>{el.textContent=value;el.oninput();el.onblur();};
+  set(heading(),'独立');set(label(),'局部');model.title='再次改名';model.nodes[0].title='列表页';view.render();
+  assert.equal(heading().textContent,'独立');assert.equal(label().textContent,'局部');
+  set(heading(),'');set(label(),'');assert.equal(heading().textContent,'再次改名');assert.equal(label().textContent,'列表页');
+  assert.equal(page.title,undefined);assert.equal(model.document.title,undefined);view.leave();
 });

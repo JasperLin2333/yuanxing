@@ -4,7 +4,7 @@ import {createHash,randomBytes,randomUUID} from 'node:crypto';
 import {createServer} from 'node:http';
 import {execFile} from 'node:child_process';
 import {createStore,createHandler,gracefulShutdown} from './server.mjs';
-import {launchIdentity} from './launcher.mjs';
+import {launchIdentity,launcherHome} from './launcher.mjs';
 
 const validId=id=>typeof id==='string'&&/^[a-zA-Z][\w-]*$/.test(id);
 export function deriveProjectId(nameOrRoot,existingIds=new Set()){
@@ -62,6 +62,52 @@ export async function registerProject(file,{id,title,root,builder,validator,exte
   }finally{await fs.rm(tmp,{force:true});await lock.close();await fs.rm(file+'.lock',{force:true});}
 }
 
+// 仅主动改名时同步登记名，普通保存保留项目别名和工作区扩展配置。
+export async function workspaceTitleSync(file,root,home=launcherHome()){
+  const real=await fs.realpath(root);
+  if(!file){
+    // 未显式指定工作区时只匹配已配置启动器中的同一真实目录，绝不按名称推断。
+    try{file=JSON.parse(await fs.readFile(path.join(home,'launcher.json'),'utf8')).workspace;}
+    catch(error){if(error.code==='ENOENT')return;throw error;}
+    if(!file)return;
+    const config=await readWorkspaceConfig(file);
+    let registered=false;
+    for(const entry of config.projects){
+      const dir=path.resolve(path.dirname(file),entry.root);
+      if(dir===real||await fs.realpath(dir).catch(()=>null)===real){registered=true;break;}
+    }
+    if(!registered)return;
+  }
+  file=path.resolve(file);
+  const item=(await readWorkspace(file)).projects.find(entry=>entry.root===real);
+  if(!item)throw new Error('工作区未登记当前项目，请核对 --workspace 与 --root');
+  return (...args)=>syncProjectName(file,item,...args);
+}
+async function syncProjectName(file,item,title,persist,rollback){
+  if(typeof title!=='string'||!title.trim()||/[\r\n]/.test(title))throw new Error('项目名称不能为空或换行');
+  const lock=await fs.open(file+'.lock','wx').catch(error=>{
+    if(error.code==='EEXIST')throw new Error('工作区正在更新，请稍后重试');
+    throw error;
+  });
+  const tmp=file+'.'+randomUUID()+'.tmp';
+  try{
+    const before=await fs.readFile(file,'utf8'),config=JSON.parse(before);
+    const entry=config.projects.find(p=>p.id===item.id);
+    if(!entry||entry.title!==item.title||await fs.realpath(path.resolve(path.dirname(file),entry.root))!==item.root)
+      throw new Error('项目登记已变化，请重新打开工作台核对名称');
+    entry.title=title;
+    await fs.writeFile(tmp,JSON.stringify(config,null,2)+'\n',{flag:'wx',mode:(await fs.stat(file)).mode});
+    const saved=await persist();
+    try{
+      if(await fs.readFile(file,'utf8')!==before)throw new Error('工作区已变化，请重新核对项目名');
+      await fs.rename(tmp,file);
+    }catch(error){await rollback(saved.revision);throw error;}
+    return saved;
+  }finally{
+    await lock.close();await fs.rm(file+'.lock',{force:true});await fs.rm(tmp,{force:true});
+  }
+}
+
 export function createWorkspaceHandler(file,token,{project}={}){
   const stores=new Map(),handlers=new Map();
   let cachedStat=null,cachedConfig=null;
@@ -90,11 +136,11 @@ export function createWorkspaceHandler(file,token,{project}={}){
       const match=url.pathname.match(/^\/p\/([a-zA-Z][\w-]*)\/(.*)$/),item=match&&config.projects.find(item=>item.id===match[1]);
       if(!item)return send(404,{error:'项目入口不存在'});
       if(req.method==='GET'&&!match[2])res.setHeader?.('Set-Cookie',`${cookieName}=${item.id}; Path=/; Max-Age=31536000; SameSite=Lax; HttpOnly`);
-      const key=JSON.stringify(item);if(!stores.has(key))stores.set(key,createStore(item.root,item));
+      const key=JSON.stringify({...item,title:undefined});if(!stores.has(key))stores.set(key,createStore(item.root,item));
       const store=await stores.get(key),basePath=`/p/${item.id}`;
       const handlerKey=key+'\0'+JSON.stringify(projects);
       let handler=handlers.get(handlerKey);
-      if(!handler){handler=createHandler(store,token,{basePath,projectId:item.id,projects});if(handlers.size>32)handlers.clear();handlers.set(handlerKey,handler);}
+      if(!handler){handler=createHandler(store,token,{basePath,projectId:item.id,projects,syncTitle:(...args)=>syncProjectName(resolvedFile,item,...args)});if(handlers.size>32)handlers.clear();handlers.set(handlerKey,handler);}
       req.url='/'+match[2]+url.search;
       return handler(req,res);
     }catch(error){send(error.status||400,{error:error.message});}

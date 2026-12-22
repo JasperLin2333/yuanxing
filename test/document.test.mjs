@@ -212,3 +212,48 @@ test('段落插图与默认折叠跟随工作台标题改名，离线编译只�
   assert(html.includes('doc-fold'));assert(!html.includes('function documentLayoutControls('));
   assert.equal(await fs.readFile(path.join(root,'需求.md'),'utf8'),'## 说明\n正文\n### 其他限制\n必须检查');
 });
+
+test('恢复删行保留原始格式，拒绝覆盖并发修改和重复恢复',async t=>{
+  const text='# 需求\r\n## 功能\r\n- 原话\r\n下一行\r\n## 其他\r\n保持\r\n';
+  const f=await editableProject(t,text),file=path.join(f.root,'需求.md');
+  const deleted=await f.store.saveDocumentSource(f.change(1,'原话','',{removeLine:true}));
+  const restore=()=>f.store.saveDocumentSource({id:f.block.id,key:f.key,version:deleted.documentSourceVersions[f.key],restoreToken:deleted.restoreToken});
+  const remaining=await fs.readFile(file,'utf8');
+  await fs.writeFile(file,remaining+'新内容');await assert.rejects(restore,{status:409});
+  await fs.writeFile(file,remaining);await restore();assert.equal(await fs.readFile(file,'utf8'),text);
+  await assert.rejects(restore,{status:409});
+});
+
+test('插图定位失效或重复时阻止写入与导出，保留原文和旧编排',async t=>{
+  const {root,model}=await project(t),source={id:'s',type:'source',path:'需求.md',section:'说明'};
+  const page={id:'p',type:'prototype',node:'detail',placement:{source:'s',after:'入口'}};
+  model.document={version:1,blocks:[source,page]};
+  const file=path.join(root,'需求.md'),raw='## 说明\n### 入口\n说明正文\n### 其他';
+  await fs.writeFile(file,raw);
+  await fs.writeFile(path.join(root,'artifact/workbench.json'),JSON.stringify(model));
+  const store=await createStore(root),bundle=await store.load(),key=documentSourceKey(source);
+  await assert.rejects(store.saveDocumentSource({id:'s',key,version:bundle.documentSourceVersions[key],line:1,before:'入口',value:'其他'}),/插图位置/);
+  assert.equal(await fs.readFile(file,'utf8'),raw);
+  page.placement.after='丢失';
+  await assert.rejects(store.save(model,bundle.revision),/插图位置/);
+  assert.equal((await store.readModel()).model.document.blocks[1].placement.after,'入口');
+  await fs.writeFile(file,raw.replace('入口','新入口'));
+  await assert.rejects(store.check(),/插图位置/);
+  await assert.rejects(standalone(await store.load()),/插图位置/);
+});
+test('导出时文档标题优先，首段同名不重复，保留独立的原文标题',async()=>{
+  const {exportDocumentMarkdown}=await import('../runtime/document.mjs');
+  const source={id:'s',type:'source',path:'需求.md'},model={title:'项目',document:{blocks:[source]}};
+  const bundle={documentSources:{[documentSourceKey(source)]:'# 项目\n原文'}};
+  assert.equal(exportDocumentMarkdown(model,bundle),'# 项目\n原文\n');
+  model.document.title='独立标题';
+  assert.equal(exportDocumentMarkdown(model,bundle),'# 独立标题\n\n# 项目\n原文\n');
+});
+
+test('重点随正文校验，代码示例中的同名标题不干扰插图',async()=>{
+  const {documentReferenceIssues}=await import('../runtime/document.mjs');
+  const source={type:'source',id:'s',path:'需求.md',important:['旧重点']},page={id:'p',type:'prototype',placement:{source:'s',after:'详情'}};
+  const model={document:{blocks:[source,page]}},texts={[documentSourceKey(source)]:'## 详情\n新重点\n~~~\n## 详情\n~~~'};
+  assert.match(documentReferenceIssues(model,texts).join(),/旧重点/);
+  source.important=['新重点'];assert.deepEqual(documentReferenceIssues(model,texts),[]);
+});

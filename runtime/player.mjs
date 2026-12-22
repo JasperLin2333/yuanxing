@@ -25,8 +25,8 @@ export function createPreviewQueue({request,cancel,batch=3,now=()=>performance.n
     const start=now(),limit=Math.min(batch,jobs.size);
     for(let i=0;i<limit&&jobs.size;i++){
       const [key,run]=jobs.entries().next().value;
-      jobs.delete(key);run();
-      if(now()-start>=budget)break;
+      jobs.delete(key);
+      if(run()===true||now()-start>=budget)break;
     }
     schedule();
   };
@@ -163,7 +163,7 @@ export function pageBridge(config,componentRect) {
         focusObserver?.disconnect();focusTarget=target;
         if(target&&typeof ResizeObserver!=='undefined'){focusObserver=new ResizeObserver(scheduleMeasure);focusObserver.observe(target);}
       }
-      send('component-bounds',rect?{rect}:{missing:true});
+      send('component-bounds',rect?{rect}:{missing:true,closed:target?.tagName==='DIALOG'&&!target.open});
     }
   }
   function scheduleMeasure() {

@@ -569,3 +569,15 @@ test('同名图片覆盖后详情采用最新资源，保留缩放与阅读位�
   s.fetch=async url=>({ok:true,json:async()=>({revision:'external',sourceVersion:'v3',model:fixture()})});
   await f.run();assert.equal(s.selected.id,n.id);
 });
+
+test('移动增量支持连续撤销、重做及保留外部字段',()=>{
+  const m=fixture(),h=new History(),original=m.nodes[0].x;
+  for(let i=0;i<100;i++){h.push(m);m.nodes[0].x++;h.compactMove(m);}
+  assert.equal(h.past.length,100);assert(h.bytes<20000);
+  const external=clone(m);external.nodes[0].title='外部名称';
+  h.rebase(m,external);let result=external;
+  for(let i=0;i<100;i++)result=h.undo(result);
+  assert.equal(result.nodes[0].x,original);assert.equal(result.nodes[0].title,'外部名称');
+  result=h.redo(result);assert.equal(result.nodes[0].x,original+1);
+  h.push(result);assert.equal(h.future.length,0);
+});

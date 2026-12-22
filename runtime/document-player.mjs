@@ -105,10 +105,12 @@ export function mountDocumentPrototype(host, initialNode, viewport, block) {
     frameScale:block.frameScale==null&&frameScale===1?undefined:frameScale
   });
   const resize=()=>{
-    if(!viewport.isConnected)return;
+    if(disposed||!viewport.isConnected)return;
     const old=layout;
     layout=computeLayout();
-    viewport.style.width=(layout.width+2)+'px';viewport.style.height=(layout.height+2)+'px';
+    const width=(layout.width+2)+'px',height=(layout.height+2)+'px';
+    if(viewport.style.width!==width)viewport.style.width=width;
+    if(viewport.style.height!==height)viewport.style.height=height;
     if(!stage)return;
     stage.style.clipPath=focusRect?'inset(12px)':'';
     stage.style.visibility=node.id===initialNode.id&&block.selector&&(!focusRect||missing)?'hidden':'';
@@ -200,22 +202,36 @@ export function mountDocumentPrototype(host, initialNode, viewport, block) {
   const outgoing=()=>host.model().edges.filter(edge=>edge.from===node.id&&!edge.diagram&&!isDeletedNode(host.model(),host.model().nodes.find(n=>n.id===edge.to)));
   const scoped=fn=>host.scope?host.scope({n:node,current:node.id,frames:{[node.id]:frame},frame,pageScale,experience:true,model:host.model()},fn):fn();
   const follow=edges=>{const edge=eligibleEdges(edges,context)[0];if(!edge)return;if(scoped(()=>extension?.travel?.(edge)))return;context=nextContext(context,edge);navigate(edge.to);};
-  let componentObserver,boundsObserver,observedTarget,inspectTimer,missing=false;
-  const showComponentMessage=()=>{
-    if(!block.selector||node.id!==initialNode.id)return;
+  let componentObserver,boundsObserver,observedTarget,inspectTimer,boundsFrame=null,missing=false;
+  let missingTimer,closedDialog=false;
+  function clearMissing(){
+    clearTimeout(missingTimer);missingTimer=undefined;
+    missing=false;closedDialog=false;
+  }
+  const showComponentMessage=(closed=false)=>{
+    if(disposed||!stage||!block.selector||node.id!==initialNode.id)return;
+    closedDialog=closed;
+    if(missing)return;
+    // 先遮住裁切区，避免弹窗关闭后露出底页。短暂重排不重建 iframe。
     missing=true;stage.style.visibility='hidden';
-    if(!viewport.querySelector('.doc-component-message')){
-      const message=document.createElement('p');message.className='doc-component-message';
-      message.textContent='当前组件未显示，请刷新原型恢复初始状态。';viewport.append(message);
-    }
+    missingTimer=setTimeout(()=>{
+      if(disposed||!stage||!missing)return;
+      // 只恢复曾经显示过且明确关闭的弹窗，避免加载失败时循环刷新。
+      if(closedDialog&&focusRect&&!host.inspect){reset();return;}
+      const message=document.createElement('div');message.className='doc-component-message';
+      const hint=document.createElement('span'),retry=document.createElement('button');
+      hint.textContent=focusRect?'组件已离开当前预览范围':'未找到选中的组件';
+      retry.type='button';retry.textContent='恢复初始状态';retry.onclick=reset;
+      message.append(hint,retry);viewport.append(message);
+    },focusRect?400:1500);
   };
   const setFocus=rect=>{
     if(!block.selector||node.id!==initialNode.id)return;
     if(!Array.isArray(rect)||rect.length!==4||!rect.every(Number.isFinite)||rect[2]<=0||rect[3]<=0){showComponentMessage();return;}
-    const changed=JSON.stringify(focusRect)!==JSON.stringify(rect);
+    const changed=!focusRect||focusRect[0]!==rect[0]||focusRect[1]!==rect[1]||focusRect[2]!==rect[2]||focusRect[3]!==rect[3];
     const warning=viewport.querySelector('.doc-component-message');
-    if(!changed&&!warning)return;
-    missing=false;warning?.remove();focusRect=rect;if(changed)fitted=true;resize();
+    if(!changed&&!missing&&!warning)return;
+    clearMissing();warning?.remove();focusRect=rect;if(changed)fitted=true;resize();
   };
   const componentBounds=()=>{
     if(disposed||node.id!==initialNode.id||!block.selector||!frame?.contentDocument)return;
@@ -224,13 +240,22 @@ export function mountDocumentPrototype(host, initialNode, viewport, block) {
       if(observedTarget!==target){
         boundsObserver?.disconnect();observedTarget=target;
         if(target&&typeof ResizeObserver!=='undefined'){
-          boundsObserver=new ResizeObserver(componentBounds);boundsObserver.observe(target);
+          boundsObserver=new ResizeObserver(scheduleComponentBounds);boundsObserver.observe(target);
         }
       }
-      setFocus(visibleComponentRect(target));
+      if(target?.tagName==='DIALOG'&&!target.open)showComponentMessage(true);
+      else setFocus(visibleComponentRect(target));
     }catch{showComponentMessage();}
   };
+  const scheduleComponentBounds=()=>{
+    if(disposed)return;
+    if(typeof requestAnimationFrame!=='function'){componentBounds();return;}
+    if(boundsFrame!==null)return;
+    boundsFrame=requestAnimationFrame(()=>{boundsFrame=null;componentBounds();});
+  };
   function disconnectComponent(){
+    clearMissing();
+    if(boundsFrame!==null&&typeof cancelAnimationFrame==='function'){cancelAnimationFrame(boundsFrame);boundsFrame=null;}
     componentObserver?.disconnect();boundsObserver?.disconnect();observedTarget=null;clearTimeout(inspectTimer);
   }
   // 选择器预览仅返回候选范围，隔离页面继续通过原令牌通信。
@@ -265,10 +290,10 @@ export function mountDocumentPrototype(host, initialNode, viewport, block) {
         bindNativeDocument(frame.contentDocument,{getEdges:()=>eligibleEdges(scoped(()=>extension.outgoing?extension.outgoing(outgoing(),frame.contentDocument,node.id):outgoing()),context),follow,onInput:(event,type)=>scoped(()=>extension.nativeInput?.(event,type)),onKeyDown:event=>scoped(()=>extension.nativeKeyDown?.(event))});
         if(block.selector){
           const doc=frame.contentDocument,release=unbindFrame;
-          doc.addEventListener('scroll',componentBounds,true);
-          unbindFrame=()=>{doc.removeEventListener('scroll',componentBounds,true);release?.();};
+          doc.addEventListener('scroll',scheduleComponentBounds,{capture:true,passive:true});
+          unbindFrame=()=>{doc.removeEventListener('scroll',scheduleComponentBounds,true);release?.();};
           componentBounds();
-          if(typeof MutationObserver!=='undefined'){componentObserver=new MutationObserver(componentBounds);componentObserver.observe(doc.body,{subtree:true,attributes:true,childList:true});}
+          if(typeof MutationObserver!=='undefined'){componentObserver=new MutationObserver(scheduleComponentBounds);componentObserver.observe(doc.body,{subtree:true,attributes:true,childList:true});}
         }
       }
       resize();
@@ -301,28 +326,35 @@ export function mountDocumentPrototype(host, initialNode, viewport, block) {
     if(data.type==='context')context={...context,...cleanContext(data.context)};
     if(data.type==='follow'&&Array.isArray(data.ids)){context={...context,...cleanContext(data.context)};follow(outgoing().filter(edge=>data.ids.includes(edge.id)));}
     if(host.inspect&&data.type==='component-options'&&Array.isArray(data.items))host.onComponents(data.items,data.query||{});
-    if(data.type==='component-bounds'){if(data.missing)showComponentMessage();else setFocus(data.rect);}
+    if(data.type==='component-bounds'){if(data.missing)showComponentMessage(data.closed===true);else setFocus(data.rect);}
   };
-  const isBusy=()=>{if(frameDrag)return true;if(!frame)return false;try{const doc=frame.contentDocument;return document.activeElement===frame||!!doc?.activeElement?.matches('input,textarea,select,[contenteditable="true"]');}catch{return document.activeElement===frame;}};
+  const isBusy=()=>{if(frameDrag||drag)return true;if(!frame)return false;try{const doc=frame.contentDocument;return document.activeElement===frame||!!doc?.activeElement?.matches('input,textarea,select,[contenteditable="true"]');}catch{return document.activeElement===frame;}};
   const playerEntry={mounted:false,inView:!useLazy,onKey:key,onBlur:blur,onMessage:message,onResize:resize,isBusy,suspend};
   activePlayers.add(playerEntry);playersByToken.set(bridgeToken,playerEntry);syncWindowListeners();
   const observer=typeof ResizeObserver!=='undefined'?new ResizeObserver(resize):null;
-  const refresh=()=>queueMicrotask(()=>{
+  let refreshPending=false,observedRoot;
+  const refresh=()=>{
+    if(disposed||refreshPending)return;
+    refreshPending=true;
+    queueMicrotask(()=>{
+    refreshPending=false;
     if(disposed)return;
     observer?.disconnect();observer?.observe(viewport.parentElement||viewport);
     const copy=pairedCopy();if(copy)observer?.observe(copy);
     resize();
-    if(useLazy){
+    const root=viewport.closest?.('#document-view')||null;
+    if(useLazy&&observedRoot!==root){
+      observedRoot=root;
       unobserveVisibility?.();
-      unobserveVisibility=observeVisibility(viewport,viewport.closest?.('#document-view')||null,visible=>{
+      unobserveVisibility=observeVisibility(viewport,root,visible=>{
         playerEntry.inView=visible;
         if(visible)ensureMounted();
         else if(playerEntry.mounted&&node.kind!=='image')evictDocumentFrames();
       });
     }
-  });
+  });};
   if(useLazy){layout=computeLayout();viewport.style.width=(layout.width+2)+'px';viewport.style.height=(layout.height+2)+'px';}
   else render();
   refresh();
-  return {refresh,fit,zoom,probe,updateBlock(next){block=next;const value=block.frameScale??1;if(value!==savedFrameScale){savedFrameScale=value;changeFrameScale(value);}},dispose(){if(disposed)return;finishFrameResize(true);disposed=true;++playbackGeneration;unobserveVisibility?.();unobserveVisibility=null;unbindFrame?.();viewport.removeEventListener('pointermove',frameResizeMove);viewport.removeEventListener('pointerup',frameResizeEnd);viewport.removeEventListener('pointercancel',frameResizeEnd);viewport.removeEventListener('lostpointercapture',frameResizeEnd);viewport.removeEventListener('pointerdown',panDown,true);viewport.removeEventListener('pointermove',panMove);viewport.removeEventListener('pointerup',panEnd);viewport.removeEventListener('pointercancel',panEnd);viewport.removeEventListener('wheel',wheel);observer?.disconnect();disconnectComponent();extension?.dispose?.();activePlayers.delete(playerEntry);playersByToken.delete(bridgeToken);liveDocumentFrames.delete(playerEntry);syncWindowListeners();},isBusy};
+  return {refresh,fit,zoom,probe,updateBlock(next){block=next;const value=block.frameScale??1;if(value!==savedFrameScale){savedFrameScale=value;changeFrameScale(value);}},dispose(){if(disposed)return;finishFrameResize(true);disposed=true;++playbackGeneration;unobserveVisibility?.();unobserveVisibility=null;unbindFrame?.();viewport.removeEventListener('pointermove',frameResizeMove);viewport.removeEventListener('pointerup',frameResizeEnd);viewport.removeEventListener('pointercancel',frameResizeEnd);viewport.removeEventListener('lostpointercapture',frameResizeEnd);viewport.removeEventListener('pointerdown',panDown,true);viewport.removeEventListener('pointermove',panMove);viewport.removeEventListener('pointerup',panEnd);viewport.removeEventListener('pointercancel',panEnd);viewport.removeEventListener('wheel',wheel);observer?.disconnect();disconnectComponent();extension?.dispose?.();activePlayers.delete(playerEntry);playersByToken.delete(bridgeToken);liveDocumentFrames.delete(playerEntry);viewport.replaceChildren();frame=null;stage=null;tools=null;zoomLabel=null;syncWindowListeners();},isBusy};
 }

@@ -48,6 +48,7 @@ test('画布预览及以图片为产品入口仍能正常打开页面',()=>{
 });
 test('Esc 先返回图片，后退出完整原型；取消预览事件保留返回行为',()=>{
   const {state:s,$,context,listeners}=fixture();
+  s.documentMode=false;
   const start=source.indexOf("$('#image-preview-dialog').addEventListener('cancel'"),end=source.indexOf("window.addEventListener('beforeunload'",start);assert(end>start);
   vm.runInContext(source.slice(start,end),context);
   const key=()=>({key:'Escape',defaultPrevented:false,target:{closest:()=>null},preventDefault(){this.defaultPrevented=true;}});

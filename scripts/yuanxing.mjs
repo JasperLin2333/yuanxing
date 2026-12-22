@@ -17,7 +17,7 @@ node scripts/yuanxing.mjs workspace list --workspace <工作区.json>
 node scripts/yuanxing.mjs serve --workspace <工作区.json> [--project 标识] [--open]
 node scripts/yuanxing.mjs open [--root <项目目录> | --workspace <工作区.json>] [--project 标识] [--port 4318] [--reuse | --no-browser]
 node scripts/yuanxing.mjs desktop [--root <项目目录> | --workspace <工作区.json>]
-node scripts/yuanxing.mjs apply --root <目录> --base <修改前JSON> --model <修改后JSON>
+node scripts/yuanxing.mjs apply --root <目录> --base <修改前JSON> --model <修改后JSON> [--workspace <工作区.json>]
 node scripts/yuanxing.mjs updates add --root <目录> --text <变更说明> [--date YYYY-MM-DD] [--section 章节或位置] [--before 原文] [--after 新文] [--node 页面标识] [--label 跳转名称] [--id 标识]
 node scripts/yuanxing.mjs updates list --root <目录> [--json]
 node scripts/yuanxing.mjs locate --root <目录> [--query 关键词或页面标识] [--module 模块标识] [--limit 6] [--json]
@@ -186,9 +186,9 @@ export async function run(args,{sessionToken}={}){
     else{
       await fs.mkdir(path.join(root,'artifact/pages'),{recursive:true});await fs.mkdir(path.join(root,'artifact/assets'));
       await fs.writeFile(path.join(root,'需求.md'),`# ${title}\n\n## 1. 背景与目标\n\n待补充需求背景、核心痛点与本期目标。\n\n## 2. 功能清单\n\n| 模块 | 功能点 | 说明 |\n| --- | --- | --- |\n| 主要流程 | 待补充 | 待补充 |\n\n## 3. 功能详情\n\n### 3.1 主要流程\n\n待补充交互流程与业务规则。\n`,{flag:'wx'});
-      await fs.writeFile(path.join(root,'artifact/workbench.json'),JSON.stringify({version:1,nodeStateVersion:1,title,entryModule:'main',modules:[{id:'main',title:'主要流程'}],nodes:[],edges:[],annotations:[],document:{version:1,blocks:[{id:'prd-main',type:'source',path:'需求.md'}]}},null,2)+'\n',{flag:'wx'});
+      await fs.writeFile(path.join(root,'artifact/workbench.json'),JSON.stringify({version:1,nodeStateVersion:1,title,showPrototype:false,entryModule:'main',modules:[{id:'main',title:'主要流程'}],nodes:[],edges:[],annotations:[],document:{version:1,blocks:[{id:'prd-main',type:'source',path:'需求.md'}]}},null,2)+'\n',{flag:'wx'});
     }
-    if(template==='iteration'){const {migrateNodeState}=await import('../runtime/node-state.mjs');const file=path.join(root,'artifact/workbench.json'),model=migrateNodeState(JSON.parse(await fs.readFile(file,'utf8')));if(flags.name)model.title=flags.name;await fs.writeFile(file,JSON.stringify(model,null,2)+'\n');}
+    if(template==='iteration'){const {migrateNodeState}=await import('../runtime/node-state.mjs');const file=path.join(root,'artifact/workbench.json'),model=migrateNodeState(JSON.parse(await fs.readFile(file,'utf8')));model.showPrototype=false;if(flags.name)model.title=flags.name;await fs.writeFile(file,JSON.stringify(model,null,2)+'\n');}
     if(flags.workspace){
       const {registerProject}=await import('../runtime/workspace.mjs');
       const workspace=path.resolve(flags.workspace);
@@ -253,7 +253,13 @@ export async function run(args,{sessionToken}={}){
   }
   if(command==='apply'){
     const baseRaw=await fs.readFile(path.resolve(required(flags,'base')),'utf8'),base=JSON.parse(baseRaw),next=JSON.parse(await fs.readFile(path.resolve(required(flags,'model')),'utf8'));
-    try{const saved=await store.save(next,createHash('sha256').update(baseRaw).digest('hex'),base);console.log('已合并保存 '+saved.revision);}
+    let syncTitle;
+    if(next.title!==base.title){
+      const {workspaceTitleSync}=await import('../runtime/workspace.mjs');
+      syncTitle=await workspaceTitleSync(flags.workspace,root);
+      if(!syncTitle)console.warn('独立项目改名未同步登记名。已登记项目请使用 --workspace 指定工作区。');
+    }
+    try{const saved=await store.save(next,createHash('sha256').update(baseRaw).digest('hex'),base,syncTitle,{checkImportant:true});console.log('已合并保存 '+saved.revision);}
     catch(error){if(error.details)console.error(JSON.stringify({base,local:next,...error.details},null,2));throw error;}return;
   }
   const {model,revision}=await store.readModel(),base=JSON.parse(JSON.stringify(model));

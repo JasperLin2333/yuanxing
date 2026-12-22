@@ -82,6 +82,7 @@ test('CLI 从空目录建项目、导入现有 HTML、连接并导出，保护�
   const dir=await temporary(t),project=path.join(dir,'new'),input=path.join(dir,'input.html'),original='<html><body><button id="go">继续</button><script>document.title="保留本地脚本";</script></body></html>';
   await fs.writeFile(input,original);await run(['init',project,'--name','独立项目']);await run(['add','--root',project,'--source',input,'--id','first']);await run(['add','--root',project,'--source',input,'--id','second']);
   await run(['connect','--root',project,'--from','first','--to','second','--selector','#go']);await run(['check','--root',project]);await run(['export','--root',project,'--view','prototype']);
+  assert.equal(JSON.parse(await fs.readFile(path.join(project,'artifact/workbench.json'),'utf8')).showPrototype,false);
   assert.equal(await fs.readFile(input,'utf8'),original);assert((await fs.readFile(path.join(project,'dist/prototype.html'),'utf8')).includes('保留本地脚本'));
   await assert.rejects(run(['init',project]),/已存在/);await assert.rejects(run(['export','--root',project,'--view','prototype']),/已存在/);
   await assert.rejects(run(['connect','--root',project,'--from','first','--to','second']),/可操作跳转/);
@@ -142,6 +143,7 @@ test('安装包脱离源码目录后可真实执行命令；符号链接和空�
   for(const args of [['init',project,'--template','iteration'],['check','--root',project],['export','--root',project,'--view','prototype']]){
     const result=spawnSync(process.execPath,[path.join(alias,'scripts/yuanxing.mjs'),...args],{encoding:'utf8'});assert.equal(result.status,0,result.stderr);assert(result.stdout.trim().length>0,'CLI 没有执行入口');
   }
+  assert.equal(JSON.parse(await fs.readFile(path.join(project,'artifact/workbench.json'),'utf8')).showPrototype,false);
   assert((await fs.stat(path.join(project,'dist/prototype.html'))).size>1000);
   const again=spawnSync(process.execPath,[path.join(root,'scripts/install.mjs'),'--target',target],{encoding:'utf8'});assert.notEqual(again.status,0);assert((await fs.stat(path.join(target,'SKILL.md'))).isFile());
 });

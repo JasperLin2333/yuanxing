@@ -325,7 +325,7 @@ test('同帧的卡片拖动合并，分叉跟随，最后一个指针位置在�
   let writes=0,serial=0,saves=0;
   const state={model,readonly:false,camera:{scale:1},activeCanvasGesture:null,activeCanvasNodes:()=>model.nodes,selectedNodeIds:()=>['a'],history:new History(),
     snapNodeGroup:(nodes,ids,[x,y])=>({positions:[{id:'a',x,y}],guides:[]}),
-    moveActiveNodes:(model,positions)=>{writes++;return moveCanvasNodes(model,'flow',positions);},
+    recycleOpen:false,$:()=>({}),moveActiveNodes:(model,positions)=>{writes++;return moveCanvasNodes(model,'flow',positions);},
     requestAnimationFrame:fn=>{frames.set(++serial,fn);return serial;},cancelAnimationFrame:id=>frames.delete(id),
     document:{querySelectorAll:()=>cards.values(),addEventListener:(key,fn)=>listeners.set(key,fn),removeEventListener:key=>listeners.delete(key)},
     paintLines(){},drawAlignmentGuides(){},drawLines(){},updateHistoryButtons(){},scheduleSave(){saves++;},nodeOpenAfter:0,dirty:false,performance};

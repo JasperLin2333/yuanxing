@@ -54,6 +54,17 @@ test('大数据默认压缩且原图、事件、正文及 Unicode 可静态无�
   assert.throws(()=>decodeExportArtifact({encoding:'gzip-base64',data:'aW52YWxpZA=='},gunzipSync));
 });
 
+test('普通导出保留隐藏设置，指定完整原型只开启导出副本',async()=>{
+  const bundle=fixture();bundle.model.showPrototype=false;
+  for(const view of ['review','prototype']){
+    const html=await standalone(bundle,{view});
+    const artifact=JSON.parse(html.match(/<script id="yuanxing-artifact" type="application\/json">([\s\S]*?)<\/script>/)[1]);
+    const boot=JSON.parse(html.match(/<script>globalThis\.YUANXING_BOOT=([\s\S]*?);<\/script>/)[1]);
+    const restored=restoreExportBoot(boot,decodeExportArtifact(artifact,gunzipSync));
+    assert.equal(restored.bundle.model.showPrototype,view==='prototype');
+    assert.equal(bundle.model.showPrototype,false);
+  }
+});
 test('三个视图真实执行内嵌解压器和启动还原，无网络及原生解压 API 仍保留完整页面',async()=>{
   const bundle=fixture(),expected=createCompatibilityBundle(bundle);
   for(const view of ['review','prototype','document']){

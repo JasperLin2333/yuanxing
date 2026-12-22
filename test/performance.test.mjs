@@ -366,3 +366,64 @@ test('已声明的页面模板、标题和初始状态会触发重建，纯画�
   node.title='重命名';await run(2);node.initialContext={tab:'other'};await run(3);
   await fs.writeFile(path.join(root,source),'B');assert.equal(await run(4),'B');
 });
+
+test('侧栏切换模块原地复用 DOM，不重建搜索框与已展开列表，previewQueue 按重任务分帧，选择器跳过相同选项重建',async t=>{
+  const {createLibrary}=await import('../runtime/library.mjs');
+  const {createSelect}=await import('../runtime/select.mjs');
+  const originals={document:globalThis.document};
+  t.after(()=>{if(originals.document===undefined)delete globalThis.document;else globalThis.document=originals.document;});
+  let created=0;
+  function makeEl(tag){
+    created++;
+    const listeners=new Map();
+    const item={tag,children:[],className:'',dataset:{},attrs:{},style:{},textContent:'',
+      append(...args){for(const child of args){if(typeof child==='string')continue;this.children.push(child);child.parentElement=this;}},
+      replaceChildren(){this.children=[];},setAttribute(k,v){this.attrs[k]=v;},removeAttribute(k){delete this.attrs[k];},
+      addEventListener(k,fn){listeners.set(k,fn);},removeEventListener(){},
+      matches(sel){return sel.startsWith('.')?this.className.split(' ').includes(sel.slice(1)):sel===this.tag;},
+      closest(sel){return this.matches(sel)?this:this.parentElement?.closest(sel);},
+      querySelectorAll(sel){const target=sel.split(' ').at(-1);return this.children.flatMap(c=>[...(c.matches(target)?[c]:[]),...c.querySelectorAll(sel)]);},
+      querySelector(sel){return this.querySelectorAll(sel)[0]||null;},scrollIntoView(){}};
+    item.classList={toggle(k,on){const classes=new Set(item.className.split(' ').filter(Boolean));if(on)classes.add(k);else classes.delete(k);item.className=[...classes].join(' ');}};
+    return item;
+  }
+  globalThis.document={createElement:makeEl,createElementNS:(_,tag)=>makeEl(tag),activeElement:{}};
+  const modules=Array.from({length:8},(_,i)=>({id:'m'+i,title:'模块 '+i}));
+  const nodes=modules.flatMap((m,mi)=>Array.from({length:10},(_,ni)=>({id:`n-${mi}-${ni}`,module:m.id,kind:'html',title:`页面 ${mi}-${ni}`,x:0,y:ni*100})));
+  const model={title:'性能测试',modules,nodes};
+  let cur='m0',sel=null;
+  const nav=makeEl('nav');
+  const lib=createLibrary({getModel:()=>model,getModule:()=>cur,getSelected:()=>sel,selectModule:id=>{cur=id;},locateNode:id=>{sel={type:'node',id};}});
+  lib.renderSidebar(nav);
+  const searchBefore=nav.querySelector('.library-search');
+  // 切换模块展开 m1 后再切回 m0、m1：二次切换应零新建 DOM
+  cur='m1';lib.renderSidebar(nav);
+  const afterExpand=created;
+  cur='m0';lib.renderSidebar(nav);
+  cur='m1';lib.renderSidebar(nav);
+  assert.equal(created,afterExpand,'来回切换已展开模块不应新建任何侧栏 DOM');
+  assert.equal(nav.querySelector('.library-search'),searchBefore,'搜索框应全程复用');
+  // 仅改标题时原地更新 textContent，不重建按钮节点
+  const pageBtn=nav.querySelectorAll('.state')[0];
+  model.nodes[0].title='页面 0-0 改名';
+  const beforeRename=created;
+  lib.renderSidebar(nav);
+  assert.equal(created,beforeRename);
+  assert.equal(pageBtn.textContent,'页面 0-0 改名');
+
+  // previewQueue 遇到重任务（返回 true）时单帧即让出主线程，避免多 iframe 同帧阻塞
+  const frames=[];let heavyRan=[];
+  const q=createPreviewQueue({request:fn=>{frames.push(fn);return frames.length;},cancel(){},batch:3});
+  q.add('i1',()=>{heavyRan.push('i1');return true;});
+  q.add('i2',()=>{heavyRan.push('i2');return true;});
+  frames.shift()();
+  assert.deepEqual(heavyRan,['i1']);
+  frames.shift()();
+  assert.deepEqual(heavyRan,['i1','i2']);
+
+  // select.mjs 相同选项跳过菜单 DOM 重建
+  const selWidget=createSelect({label:'测试',options:[{value:'a',label:'甲'},{value:'b',label:'乙'}],value:'a'});
+  const beforeOpts=created;
+  selWidget.setOptions([{value:'a',label:'甲'},{value:'b',label:'乙'}]);
+  assert.equal(created,beforeOpts);
+});

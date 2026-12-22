@@ -326,12 +326,12 @@ const routingRouteClear=(route,vertices,line)=>{
   return route.points.slice(1).every((p,i)=>!vertices.some(v=>routingHits(route.points[i],p,v)));
 };
 
-function routingAuto(line,vertices,fallbackRoute){
+function routingAuto(line,vertices,fallbackRoute,vertexById){
   const kind=line.edge.lineType||'polyline';
   if(kind==='straight')return routingStraight(line.start,line.end);
   if(kind==='curve')return routingCurve(line.start,line.end,line.fromSide,line.toSide,line.edge.waypoints||[]);
   if(fallbackRoute)return {...fallbackRoute(line),lineType:'polyline',engine:'feishu'};
-  const fromB=vertices.find(v=>v.id===line.from.id)||null,toB=vertices.find(v=>v.id===line.to.id)||null;
+  const fromB=vertexById?vertexById.get(line.from.id)||null:vertices.find(v=>v.id===line.from.id)||null,toB=vertexById?vertexById.get(line.to.id)||null:vertices.find(v=>v.id===line.to.id)||null;
   const others=vertices.filter(v=>v.id!==line.from.id&&v.id!==line.to.id);
   return routingFeishuOrthogonal(line.start,line.end,line.fromSide,line.toSide,fromB,toB,others,line.from.presentation==='branch'||line.to.presentation==='branch');
 }
@@ -355,8 +355,9 @@ export function routingConflict(a,b){
 }
 function routingCoordinate(lines,vertices,pointAt,existing){
   const occupied=[],seen=new Set(),ports=new Set();
+  const pairKey=line=>line.from.id<line.to.id?line.from.id+'\0'+line.to.id:line.to.id+'\0'+line.from.id;
   const register=line=>{
-    const key=JSON.stringify([line.from.id,line.to.id].sort());
+    const key=pairKey(line);
     if(seen.has(key))return;
     seen.add(key);
     ports.add(line.start.join(','));ports.add(line.end.join(','));
@@ -368,7 +369,7 @@ function routingCoordinate(lines,vertices,pointAt,existing){
   for(const line of lines)if(fixed(line))register(line);
   for(const line of lines){
     if(fixed(line))continue;
-    const key=JSON.stringify([line.from.id,line.to.id].sort());
+    const key=pairKey(line);
     const base=line.route.points;
     // 在当前路径和端点附近探测，避免每个候选都扫描整张画布。
     const x=base.map(p=>p[0]),y=base.map(p=>p[1]);
@@ -402,10 +403,15 @@ function routingCoordinate(lines,vertices,pointAt,existing){
       if(!validConnectionShape(pts,fromSide,toSide)||pts.length>2&&pts.some((p,i)=>i&&Math.abs(p[0]-pts[i-1][0])+Math.abs(p[1]-pts[i-1][1])<16))return;
       const {cost,penalty}=score(pts);
       if(penalty>initial.penalty&&!line.route.overlaps)return;
-      if(cost>=best-.01||pts.slice(1).some((p,i)=>vertices.some(v=>routingHits(pts[i],p,v))))return;
-      // 避免新路径紧贴无关页面，造成箭头指向错误页面的错觉。
-      if(pts.slice(1).some((p,i)=>vertices.some(v=>v.id!==line.from.id&&v.id!==line.to.id&&
-        routingHits(pts[i],p,{x:v.x-10,y:v.y-10,w:v.w+20,h:v.h+20}))))return;
+      if(cost>=best-.01)return;
+      for(let i=1;i<pts.length;i++){
+        const u=pts[i-1],v=pts[i];
+        for(const box of vertices){
+          if(routingHits(u,v,box))return;
+          // 避免新路径紧贴无关页面，造成箭头指向错误页面的错觉。
+          if(box.id!==line.from.id&&box.id!==line.to.id&&routingHits(u,v,{x:box.x-10,y:box.y-10,w:box.w+20,h:box.h+20}))return;
+        }
+      }
       best=cost;choice={start:pts[0],end:pts.at(-1),fromSide,toSide,route:routingResult(pts,'feishu')};
     };
     if(initial.penalty||line.route.overlaps){
@@ -464,7 +470,7 @@ export function solveConnections(nodes,lines,{scope,manualRoute,fallbackRoute,po
     }else if(routingManual(line)){
       const manual=manualRoute(line);
       // 飞书手调折线只要自身形态合法就永久保留，允许自由穿过卡片，不被其他节点移动抹掉。
-      line.route=validConnectionShape(manual.points,line.fromSide,line.toSide)?{...manual,lineType:'polyline',manual:true}:{...routingAuto(line,vertices,fallbackRoute),manual:true,repaired:true};
+      line.route=validConnectionShape(manual.points,line.fromSide,line.toSide)?{...manual,lineType:'polyline',manual:true}:{...routingAuto(line,vertices,fallbackRoute,bounds),manual:true,repaired:true};
     }else{
       const cached=previous?.routes.get(line.edge.id);
       const reusable=cached&&previous.signatures.get(line.edge.id)===signature&&routingRouteClear(cached,fallbackRoute?vertices:changed,line);
@@ -472,7 +478,7 @@ export function solveConnections(nodes,lines,{scope,manualRoute,fallbackRoute,po
       const direct=!fallbackRoute&&reusable&&cached.points.length>2&&validConnectionShape([line.start,line.end],line.fromSide,line.toSide)
         &&vacated.some(v=>routingHits(line.start,line.end,v))&&!vertices.some(v=>routingHits(line.start,line.end,v));
       if(direct)line.route=routingResult([line.start,line.end],'feishu');
-      else line.route=reusable?cached:routingAuto(line,vertices,fallbackRoute);
+      else line.route=reusable?cached:routingAuto(line,vertices,fallbackRoute,bounds);
     }
     routes.set(line.edge.id,line.route);
   }

@@ -86,7 +86,7 @@ test('每个嵌入项独立创建扩展，普通跳转与异步回调留在原�
   const a=mountDocumentPrototype(host,m.nodes[0],first,{}),b=mountDocumentPrototype(host,m.nodes[0],second,{});env.cleanup(()=>{a.dispose();b.dispose();});
   const beforeSecond=frameOf(second);loadFrame(frameOf(first)).click('#next');assert.equal(apis[0].getState().current,'two');assert.equal(apis[1].getState().current,'one');assert.equal(frameOf(second),beforeSecond);
   await Promise.resolve();apis[1].openNode('two');assert.equal(apis[1].getState().current,'two');assert.equal(apis[1].getState().frames.two,frameOf(second));assert.equal(apis[0].getState().current,'two');
-  a.dispose();const last=frameOf(first);apis[0].openNode('one');assert.equal(frameOf(first),last,'销毁后的回调不再挂载页面');
+  a.dispose();assert.equal(first.children.length,0);apis[0].openNode('one');assert.equal(first.children.length,0,'销毁后的回调不再挂载页面');
 });
 
 test('截图热点也调用项目操作，旧 iframe 的加载和消息不改变当前页',t=>{
@@ -354,4 +354,27 @@ test('隔离页面选区探测使用独立令牌并拒绝其他来源',async t=>
   assert.equal(sent.length,0);receive({data,source:parent});assert.equal(sent.length,1);
   env.message({source:{},data:sent[0]});assert.equal(received.length,0);
   env.message({source:frame.contentWindow,data:sent[0]});assert.equal(received[0][1].id,5);
+});
+
+test('局部弹窗短暂消失后同尺寸恢复，关闭后仅恢复当前画布一次',t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const env=environment(t),m=model(),viewport=env.viewport();
+  const player=mountDocumentPrototype({model:()=>m,bundle:()=>({resources:{one:'<dialog open>申请</dialog>'}})},m.nodes[0],viewport,{selector:'dialog'});
+  env.cleanup(()=>player.dispose());
+  const original=frameOf(viewport);
+  const send=data=>{
+    const frame=frameOf(viewport),yuanxing=frame.srcdoc.match(/"token":"([^"]+)"/)[1];
+    env.message({source:frame.contentWindow,data:{yuanxing,type:'component-bounds',...data}});
+  };
+  const visible={rect:[100,100,420,320]},closed={missing:true,closed:true};
+  send(visible);send(closed);t.mock.timers.tick(120);send(visible);t.mock.timers.tick(600);
+  assert.equal(frameOf(viewport),original);assert.equal(viewport.firstElementChild.style.visibility,'');
+  send(closed);t.mock.timers.tick(450);
+  const next=frameOf(viewport);assert.notEqual(next,original);
+  send(closed);t.mock.timers.tick(2000);assert.equal(frameOf(viewport),next);
+  const warning=viewport.children.find(child=>child.className==='doc-component-message');
+  warning.children[1].onclick();assert.notEqual(frameOf(viewport),next);
+  send(visible);send({missing:true});t.mock.timers.tick(450);
+  assert(viewport.children.some(child=>child.className==='doc-component-message'));
+  refreshCanvas(viewport);send(visible);send(closed);player.dispose();t.mock.timers.tick(1000);
 });

@@ -37,7 +37,8 @@ export function offlineDocument(source){
   source=replaceExact(source,'value=>fieldChanged(model=>{const target=findDocumentBlock(model,block.id);if(target)target.text=value;})','()=>{}');
   source=replaceExact(source,'value=>fieldChanged(model=>model.rules[block.rule]=value)','()=>{}');
   source=replaceExact(source,'value=>fieldChanged(model=>{const owner=block.edge?model.edges.find(edge=>edge.id===block.edge):model.nodes.find(node=>node.id===block.node);if(owner)host.writeExplanation(owner,value);})','()=>{}');
-  source=replaceExact(source,'()=>fieldChanged(model=>model.document.title=heading.textContent)','()=>{}');
+  source=removeSection(source,'    editable(heading,','    paper.append(heading,');
+  source=removeSection(source,'      editable(title,','      if(block.selector)bar.append(');
   return assertNoEditorCode(source,'document');
 }
 export function offlineCore(source){
@@ -48,20 +49,28 @@ export function offlineCore(source){
   source=removeSection(source,'export function connectionSegmentSnap(','export function thumbnailLayout(');
   source=removeSection(source,'export function writeCanvasExplanation(','const imagePattern =');
   source=removeSection(source,'export function validate(model) {','export function overviewEdges(model) {');
-  source=removeSection(source,'function dropConnections(model,ids) {','export function moduleNodes(model, moduleId) {');
+  source=removeSection(source,'function dropConnections(model,ids) {','export function moduleNodes(');
   source=removeSection(source,'export function recycleNodes(model){','const markdownCache=new Map();');
   source=removeTail(source,'// 说明编辑区只序列化文字、基础格式与已上传图片，不保留外部粘贴的 HTML。');
   return assertNoEditorCode(source,'core');
 }
 export function offlineLibrary(source){
-  source=removeSection(source,'      if(!readonly&&moveModule){','      const title=libraryButton(');
+  source=removeSection(source,'    if(!readonly&&removeModule){','    group.append(row,pages);');
+  source=removeSection(source,'    if(!readonly&&moveModule){\n      const handle=','    const title=libraryButton(');
   source=apply(source,[
     [',getRecycleOpen,openRecycle,',','],
-    ['&&!getRecycleOpen?.()',''],
+    [',lastRecycleCount=-1,lastRecycleActive=null',''],
+    [';lastRecycleCount=-1;lastRecycleActive=null',''],
     ["    if(!readonly&&addModule)commands.append(libraryIconButton('plus','新增模块',()=>{sidebarQuery='';addModule();}));\n",''],
-    ["      if(!readonly&&removeModule)row.append(libraryIconButton('delete',`删除「${m.title}」模块`,()=>removeModule(m.id),'danger library-module-delete'));\n",''],
-    ["    if(!readonly&&moveModule){const end=libraryElement('div','library-end-drop','移到最后');end.ondragover=event=>{if(dragging){event.preventDefault();event.dataTransfer.dropEffect='move';}};end.ondrop=event=>{event.preventDefault();if(dragging){const id=dragging;dragging=null;moveModule(id,null);}nav.classList.remove('library-dragging');};modules.append(end);}\n",''],
-    ["    if(openRecycle){const footer=libraryElement('div','library-sidebar-footer'),button=libraryButton(undefined,openRecycle,`library-recycle ${getRecycleOpen?.()?'active':''}`),count=recycleNodes(model()).length;button.title='回收站：查看已删除的内容';button.append(libraryIcon('delete'),libraryElement('span','','回收站'),libraryElement('span','library-recycle-count',String(count)));footer.append(button);nav.append(footer);}\n",'']
+    ["    let endDrop=null;\n    if(!readonly&&moveModule){endDrop=libraryElement('div','library-end-drop','移到最后');endDrop.ondragover=event=>{if(dragging){event.preventDefault();event.dataTransfer.dropEffect='move';}};endDrop.ondrop=event=>{event.preventDefault();if(dragging){const id=dragging;dragging=null;moveModule(id,null);}nav.classList.remove('library-dragging');};}\n",''],
+    ["    let recycleBtn=null,recycleCountEl=null;\n    if(openRecycle){const footer=libraryElement('div','library-sidebar-footer');recycleBtn=libraryButton(undefined,openRecycle,'library-recycle');recycleCountEl=libraryElement('span','library-recycle-count','0');recycleBtn.title='回收站：查看已删除的内容';recycleBtn.append(libraryIcon('delete'),libraryElement('span','','回收站'),recycleCountEl);footer.append(recycleBtn);nav.append(footer);}\n",''],
+    ['shell={nav,search,results,modules,endDrop,recycleBtn,recycleCountEl};','shell={nav,search,results,modules};'],
+    ["    let recycledCount=0;\n",''],
+    ['if(isDeletedNode(m,n)){if(libraryIsPage(n)&&moduleIds.has(n.module))recycledCount++;continue;}','if(isDeletedNode(m,n))continue;'],
+    ["    const inRecycle=!!getRecycleOpen?.();\n",''],
+    ['&&!inRecycle',''],
+    ['      if(shell.endDrop)shell.modules.append(shell.endDrop);\n',''],
+    ["    if(shell.recycleBtn){\n      if(lastRecycleActive!==inRecycle){lastRecycleActive=inRecycle;toggleClass(shell.recycleBtn,'active',inRecycle);}\n      if(lastRecycleCount!==recycledCount){lastRecycleCount=recycledCount;shell.recycleCountEl.textContent=String(recycledCount);}\n    }\n",'']
   ]);
   source=source.replace(/^.*(?:library-recycle|library-module-handle|library-module-delete|library-end-drop|library-dragging).*\n/gm,'');
   return assertNoEditorCode(source,'library');
@@ -69,10 +78,13 @@ export function offlineLibrary(source){
 export function offlineApp(source){
   source=removeSection(source,'function deleteSelectedNodes(','function viewKey(){');
   source=removeSection(source,'function deleteSelectedConnection(){','function closeNotice(){');
-  source=removeSection(source,'function updateHistoryButtons(){','function sidebar(){');
+  source=replaceSection(source,"function renameTitle(table,id,anchor){","function runtimeUpdateBlocked(){","$('#project-select').hidden=true;\n");
+  source=replaceExact(source,'rename:(...args)=>renameTitle(...args),','');
+  source=replaceExact(source,'  if(!originalReadonly)syncProjectTitle();','');
+  source=removeSection(source,'let fadeStatus,','function sidebar(){');
   source=removeSection(source,'function openRecycle(){','function fitSelection(');
   source=removeSection(source,'const contextIcons={','function selectModule(');
-  source=removeSection(source,"    card.querySelectorAll('.node-port').forEach(port=>port.remove());",'    return card;\n  });');
+  source=removeSection(source,'    // 分叉点只在尚未使用的方向放连接点','    return card;\n  });');
   source=removeSection(source,"    if(!readonly&&selected?.type==='edge'&&selected.id===e.id){",'  }\n  for(const [key,view] of views)');
   source=removeSection(source,'function edgeGeometryGesture(','// 把手保持小而稳定：');
   source=removeSection(source,'function canvasPoint(event){','function renderImagePreview(){');
@@ -80,7 +92,7 @@ export function offlineApp(source){
   source=removeSection(source,'function capturePoint(event){','function explanationText(owner){');
   source=removeSection(source,'function writeExplanation(owner,text){','function renderInspector(){');
   source=removeSection(source,"  else{\n    const input=document.createElement('textarea');",'  document.body.append(annotationEditor);');
-  source=removeSection(source,"    if(!readonly){\n      const role=e.diagram?", "    if(readonly)pane.insertAdjacentHTML('beforeend',");
+  source=removeSection(source,"    if(!readonly){\n      if(Array.isArray(e.waypoints)){", "    if(readonly)pane.insertAdjacentHTML('beforeend',");
   source=removeSection(source,'function deleteAnnotation(id){','function pointExplanations(pane,nodeId,edgeId){');
   source=removeSection(source,"const imageTypes=['image/png'",'function closeMenus(){');
   source=removeSection(source,'function imageMenu(id,event,trigger){','function exportMenu(open=true){');
@@ -101,22 +113,25 @@ export function offlineApp(source){
     ["function moveActiveNodes(m,positions){return recycleOpen?moveRecycleNodes(m,positions):moveCanvasNodes(m,moduleId,positions);}\n",''],
     ['dragNode(event,n,card);',''],
     ['current:recycleOpen?null:current,camera:recycleOpen?cameras[moduleId]||{x:30,y:30,scale:.8}:camera','current,camera'],
-    ["recycleOpen?'回收站':model.modules.find(m=>m.id===moduleId)?.title||''","model.modules.find(m=>m.id===moduleId)?.title||''"],
     ['  if(removeNew&&model.annotations.some(a=>a.id===id)){edit(m=>{m.annotations=m.annotations.filter(a=>a.id!==id);selected=current?{type:\'node\',id:current}:null;},false);renderInspector();renderOverlays();}\n',''],
-    ["card.classList.toggle('node-recycled',recycleOpen);",''],
-    ['recycleOpen?`<span class="ref-label">${esc(model.modules.find(m=>m.id===n.module)?.title||\'\')}</span>`:n.reference','n.reference'],
+    ["validLayers.add('@recycle');",''],
+    [",modTitles=recycleOpen?new Map(model.modules.map(m=>[m.id,m.title||''])):null",''],
+    ["${recycleOpen?' node-recycled':''}",''],
+    ["const refText=recycleOpen?(modTitles.get(n.module)||''):n.reference?'关联页面':'',","const refText=n.reference?'关联页面':'',"],
     ['recycleOpen?[]:canvasSections(model,moduleId)','canvasSections(model,moduleId)',2],
     ["if(recycleOpen){if(svg.childNodes.length)svg.replaceChildren();lastLinesSignature=null;return;}",''],
     ['    path.ondblclick=hit.ondblclick=event=>editConnectionLabel(e.id,event);hit.onkeydown=event=>{if(event.key===\'Enter\'){event.preventDefault();select();editConnectionLabel(e.id,event);}};\n',''],
     ['group.ondblclick=event=>editConnectionLabel(e.id,event);if(!readonly)group.onpointerdown=event=>dragEdgeLabel(event,e.id);',''],
-    ['moduleId,recycleOpen,camera:','moduleId,camera:'],
+    ['moduleId,recycleOpen,current,pageScale','moduleId,current,pageScale'],
     ['recycleOpen=experienceReturn.recycleOpen;',''],
+    ['if(recycleOpen)selectModule(node(id).module);',''],
+    ['&&recycleOpen===false',''],
     ["  if(selected?.type==='nodes'){h.textContent=`已选 ${selected.ids.length} 个节点`;selectionControls(pane);if(!readonly)heading.append(nodeDeleteButton());return;}\n","  if(selected?.type==='nodes'){h.textContent=`已选 ${selected.ids.length} 个节点`;return;}\n"],
     ["  if(!selected&&recycleOpen){h.textContent='回收站';pane.insertAdjacentHTML('beforeend','<p class=\"hint\">选中内容后可复制或剪切，再到模块画布粘贴。</p>');return;}\n",''],
     ["  if(!selected){h.textContent='模块设置';const m=model.modules.find(m=>m.id===moduleId);if(m&&!readonly){const read=model=>{const owner=model.modules.find(item=>item.id===m.id);return owner?owner.title||'':undefined;},write=(model,value)=>{const owner=model.modules.find(item=>item.id===m.id);if(owner)owner.title=value;};pane.append(field('模块名称',m.title,(value,previous)=>{editInspectedValue(read,write,`modules/${m.id}/title`,value,previous);sidebar();}));}return;}\n","  if(!selected){h.textContent='模块设置';return;}\n"],
     ["    if(readonly)pane.insertAdjacentHTML('beforeend',`<p>${esc(e.condition||e.label)}</p><div class=\"markdown\">${richText(canvasText(e))}</div>`);\n    else{const branch=node(e.to),branchId=isBranch(branch)?branch.id:null,nameRead=model=>{if(branchId){const owner=model.nodes.find(item=>item.id===branchId);return owner?owner.title||'':undefined;}const owner=model.edges.find(item=>item.id===edgeId);return owner?owner.condition||owner.label||'':undefined;},nameWrite=(model,value)=>{if(branchId){const owner=model.nodes.find(item=>item.id===branchId);if(owner)owner.title=value;}else{const owner=model.edges.find(item=>item.id===edgeId);if(owner){owner.label=value;if(owner.condition!==undefined)owner.condition=value;}}},textRead=model=>{const owner=model.edges.find(item=>item.id===edgeId);return owner?canvasExplanation(model,owner):undefined;},textWrite=(model,value)=>{const owner=model.edges.find(item=>item.id===edgeId);if(owner)writeCanvasExplanation(owner,value);};\n      pane.append(field('操作名称',branchId?branch.title:e.condition||e.label,(value,previous)=>{editInspectedValue(nameRead,nameWrite,branchId?`nodes/${branchId}/title`:`edges/${edgeId}/label`,value,previous);drawLines();}));pane.append(field('说明正文',canvasText(e),(value,previous)=>editInspectedValue(textRead,textWrite,`edges/${edgeId}/summary`,value,previous),true,(event,input)=>pasteTextAreaImages(event,'edge',edgeId,input)));\n      heading.append(deleteIconButton('删除连线及其标记',deleteSelectedConnection));\n    }\n","    pane.insertAdjacentHTML('beforeend',`<p>${esc(e.condition||e.label)}</p><div class=\"markdown\">${richText(canvasText(e))}</div>`);\n"],
-    ["  if(!readonly){if(selected.type==='node')selectionControls(pane);if(!isBranch(n))pane.append(nodeTypeField(n));const nameRead=model=>{const owner=model.nodes.find(item=>item.id===n.id);return owner?owner.title||'':undefined;},nameWrite=(model,value)=>{const owner=model.nodes.find(item=>item.id===n.id);if(owner)owner.title=value;},textRead=model=>{const owner=model.nodes.find(item=>item.id===n.id);return owner?canvasExplanation(model,owner):undefined;},textWrite=(model,value)=>{const owner=model.nodes.find(item=>item.id===n.id);if(owner)writeCanvasExplanation(owner,value);};pane.append(field(isBranch(n)?'分支名称':'页面名称',n.title,(value,previous)=>{editInspectedValue(nameRead,nameWrite,`nodes/${n.id}/title`,value,previous);sidebar();const title=document.querySelector(`.node[data-id=\"${n.id}\"] .node-header span`);if(title)title.textContent=value;if(current===n.id)$('#viewer-title').textContent=value;if(isBranch(n))drawLines();}));pane.append(isBranch(n)?field('说明正文',canvasText(n),(value,previous)=>editInspectedValue(textRead,textWrite,`nodes/${n.id}/description`,value,previous),true,(event,input)=>pasteTextAreaImages(event,'node',n.id,input)):descriptionField(n));\n    heading.append(nodeDeleteButton([n.id]));\n  }else pane.insertAdjacentHTML('beforeend',`<strong>${esc(n.title)}</strong><div class=\"markdown\">${richText(canvasText(n))}</div>`);\n","  pane.insertAdjacentHTML('beforeend',`<strong>${esc(n.title)}</strong><div class=\"markdown\">${richText(canvasText(n))}</div>`);\n"],
-    ["  const lost=[...missing].filter(id=>outgoing(n.id).some(e=>e.id===id)||model.annotations.some(a=>a.node===n.id&&a.id===id));if(lost.length&&!readonly)pane.insertAdjacentHTML('beforeend','<p class=\"missing\">页面已变化，部分标记或绑定需重新核对。</p>');\n",''],
+    ["  if(!readonly){if(selected.type==='node')selectionControls(pane);if(!isBranch(n))pane.append(nodeTypeField(n));const nameRead=model=>{const owner=model.nodes.find(item=>item.id===n.id);return owner?owner.title||'':undefined;},nameWrite=(model,value)=>{const owner=model.nodes.find(item=>item.id===n.id);if(owner)owner.title=value;},textRead=model=>{const owner=model.nodes.find(item=>item.id===n.id);return owner?canvasExplanation(model,owner):undefined;},textWrite=(model,value)=>{const owner=model.nodes.find(item=>item.id===n.id);if(owner)writeCanvasExplanation(owner,value);};pane.append(field(isBranch(n)?'分支名称':'页面名称',n.title,(value,previous)=>{editInspectedValue(nameRead,nameWrite,`nodes/${n.id}/title`,value,previous);sidebar();const card=typeof activeCardMap!=='undefined'?activeCardMap.get(n.id):document.querySelector(`.node[data-id=\"${n.id}\"]`);const title=card?.querySelector('.node-header span');if(title){title.textContent=value;if(card._yxHeaderSig!==undefined)card._yxHeaderSig=null;}if(current===n.id)$('#viewer-title').textContent=value;if(isBranch(n))drawLines();}));pane.append(isBranch(n)?field('说明正文',canvasText(n),(value,previous)=>editInspectedValue(textRead,textWrite,`nodes/${n.id}/description`,value,previous),true,(event,input)=>pasteTextAreaImages(event,'node',n.id,input)):descriptionField(n));\n    heading.append(nodeDeleteButton([n.id]));\n  }else pane.insertAdjacentHTML('beforeend',`<strong>${esc(n.title)}</strong><div class=\"markdown\">${richText(canvasText(n))}</div>`);\n","  pane.insertAdjacentHTML('beforeend',`<strong>${esc(n.title)}</strong><div class=\"markdown\">${richText(canvasText(n))}</div>`);\n"],
+    ["  if(missing.size&&!readonly){const outIds=new Set(outgoing(n.id).map(e=>e.id));const lost=[...missing].some(id=>outIds.has(id)||model.annotations.some(a=>a.node===n.id&&a.id===id));if(lost)pane.insertAdjacentHTML('beforeend','<p class=\"missing\">页面已变化，部分标记或绑定需重新核对。</p>');}\n",''],
     ["    if(!readonly)row.append(deleteIconButton(`删除标记 ${i+1}`,()=>deleteAnnotation(a.id)));",''],
     ["$('#recycle-empty').hidden=true;",''],
     ["$('#recycle-empty').hidden=!recycleOpen||!!current||!!recycleNodes(model).length;",''],
@@ -126,7 +141,7 @@ export function offlineApp(source){
     ["    if(!originalReadonly){\n      await documentView.flush();if(pendingImages.size)await Promise.all([...pendingImages]);if(saveFlight)await saveFlight;await save();\n      if(dirty||conflict){if($('#message').hidden)notice('修改尚未保存，请重试。',[['重试',save]],'save');return;}\n    }\n",''],
     ["$('#node-image-menu').hidden=true;document.querySelectorAll('[aria-controls=\"node-image-menu\"]').forEach(button=>button.setAttribute('aria-expanded','false'));",''],
     ["case 'replace-image':chooseImageReplacement($('#node-image-menu').dataset.node);break;case 'replace-current-image':chooseImageReplacement(current);break;case 'confirm-image-replacement':{const pending=pendingImageReplacement;if(readonly||!pending)break;$('#image-replace-dialog').close();pendingImageReplacement=null;if(node(pending.id)?.path!==pending.path){notice('当前图片已改变，请重新粘贴后替换。');break;}await upload(pending.files,{replacement:pending.id,expectedPath:pending.path});break;}case 'cancel-image-replacement':$('#image-replace-dialog').close();pendingImageReplacement=null;break;",''],
-    ["    case 'undo':if(!readonly&&history.past.length){model=history.undo(model);dirty=true;selected=null;updateHistoryButtons();scheduleSave();renderAll();}break;\n",''],
+    ["    case 'redo':\n    case 'undo':if(!readonly&&(name==='undo'?history.past:history.future).length){inputGroup=null;model=history[name](model);bundle.model=model;dirty=true;selected=null;updateHistoryButtons();scheduleSave();renderAll();}break;\n",''],
     ['updateHistoryButtons();','',2],
     ["    case 'annotate':startAnnotation();break;\n",''],
     ["if(event.defaultPrevented||$('#image-replace-dialog').open)return;",'if(event.defaultPrevented)return;'],
@@ -136,7 +151,6 @@ export function offlineApp(source){
     ["  if(!edgeEditingBlocked()&&selected?.type==='edge'&&!event.ctrlKey&&!event.metaKey&&!event.altKey){\n    if(event.key==='Enter'||event.key==='F2'){event.preventDefault();editConnectionLabel(selected.id,event,{anchorAtPath:false});return;}\n    if(event.key.length===1&&event.key!==' '){event.preventDefault();editConnectionLabel(selected.id,event,{anchorAtPath:false,initialInput:event.key});return;}\n    if(event.key==='Process'||event.keyCode===229){editConnectionLabel(selected.id,event,{anchorAtPath:false,initialInput:''});return;}\n  }\n",''],
     ["  if(!readonly&&!current&&selectedNodeIds().length&&!event.ctrlKey&&!event.metaKey&&!event.altKey&&['Delete','Backspace'].includes(event.key)){event.preventDefault();deleteSelectedNodes();return;}\n",''],
     ["  if((event.ctrlKey||event.metaKey)&&!event.shiftKey&&event.key.toLowerCase()==='z'&&!readonly){event.preventDefault();activeCanvasGesture?.();action('undo');return;}if(!readonly&&!current&&!linesHidden&&selected?.type==='edge'&&!event.ctrlKey&&!event.metaKey&&!event.altKey&&['Delete','Backspace'].includes(event.key)){event.preventDefault();deleteSelectedConnection();}",''],
-    ["const projectHost=$('#project-select');\nif(boot.projects?.length){\n  const projectSelect=createSelect({label:'切换项目',variant:'yx-select-project',options:boot.projects.map(project=>({value:project.id,label:project.title})),value:boot.projectId,onChange:async id=>{\n    const target=boot.projects.find(item=>item.id===id);if(!target||target.id===boot.projectId)return;\n    projectSelect.setDisabled(true);activeCanvasGesture?.();closeAnnotationEditor();clearTimeout(timer);\n    try{await documentView.flush();if(pendingImages.size||pendingDescriptionNodes.size)throw new Error('内容正在保存，请稍后切换项目。');if(saveFlight)await saveFlight;await save();if(dirty||saving||conflict)throw new Error('当前修改尚未保存，请先处理保存提示。');saveView();location.assign(target.url);}\n    catch(error){projectSelect.setValue(boot.projectId);projectSelect.setDisabled(false);notice(error.message,[],'save');}\n  }});\n  $('#project-title').hidden=true;projectHost.hidden=false;projectHost.append(projectSelect.element);\n} else projectHost.hidden=true;\n","$('#project-select').hidden=true;\n"],
     ['restoreRuntimeView();',''],
     ["if(!originalReadonly)startSourceSync();",''],
     ["  if(!originalReadonly)startSourceSync.onExit?.();\n",''],
@@ -145,7 +159,7 @@ export function offlineApp(source){
     ['!recycleOpen&&',''],
     ['if(!n||isDeletedNode(model,n)&&!recycleOpen)return;','if(!n||isDeletedNode(model,n))return;'],
     ['||recycleOpen','',3],
-    ['recycleOpen=false;','',3]
+    ['recycleOpen=false;','',4]
   ]);
   return assertNoEditorCode(source,'app');
 }
@@ -158,8 +172,9 @@ export function offlineStyles(source){
   return assertNoEditorCode(source,'style');
 }
 export function offlineIndex(source){
+  source=removeSection(source,'<button id="rename-project"','</div><div id="view-switch"');
+  source=removeSection(source,'<div id="edit-tools">','<div id="experience-tools"');
   source=apply(source,[
-    ['<div id="edit-tools"><button data-action="undo" class="tool-icon" aria-label="撤销" title="撤销（⌘Z / Ctrl+Z）" disabled><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 5 4 10l5 5M4 10h10a6 6 0 0 1 0 12"/></svg></button><button id="annotate-trigger" class="tool-icon" data-action="annotate" aria-label="打点说明" aria-pressed="false" title="打点说明" disabled hidden><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 11.5a8.5 8.5 0 0 1-8.5 8.5H4l-1 2V11.5a8.5 8.5 0 0 1 17 0Z"/><path d="M8 11h8M12 7v8"/></svg></button></div>',''],
     ['<p id="recycle-empty" hidden>暂无已删除的内容</p>',''],
     ['<div id="node-image-menu" class="dropdown-menu editor-only" role="menu" aria-label="图片操作" hidden><button role="menuitem" data-action="replace-image"><span>替换图片</span></button></div>',''],
     ['<button id="viewer-image-trigger" class="editor-only" data-action="replace-current-image" title="替换图片（也可粘贴新图）" hidden>替换图片</button>',''],

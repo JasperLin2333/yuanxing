@@ -28,9 +28,17 @@ export function createUpdates({getModel,storage,location=globalThis.location}){
   const trigger=document.getElementById('updates-trigger'),dot=document.getElementById('updates-dot'),dialog=document.getElementById('updates-dialog'),body=document.getElementById('updates-content');
   const entries=()=>getModel()?.updates||[];
   const key=()=>`yuanxing-updates-read:${location.pathname}:${getModel()?.title||''}`;
+  let lastUnread=null;
   function refresh(){
-    const updates=entries();let read=false;try{read=(storage||globalThis.localStorage).getItem(key())===updateSignature(updates);}catch{}
-    const unread=updates.length>0&&!read;dot.hidden=!unread;trigger.setAttribute('aria-label',unread?'更新说明，有未读更新':'更新说明');
+    const updates=entries();
+    let unread=false;
+    if(updates.length>0){
+      let read=false;
+      try{read=(storage||globalThis.localStorage).getItem(key())===updateSignature(updates);}catch{}
+      unread=!read;
+    }
+    if(unread===lastUnread)return;
+    lastUnread=unread;dot.hidden=!unread;trigger.setAttribute('aria-label',unread?'更新说明，有未读更新':'更新说明');
   }
   function show(){
     const model=getModel();if(!model)return;body.replaceChildren();

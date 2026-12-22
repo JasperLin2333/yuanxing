@@ -5,7 +5,7 @@ import path from 'node:path';
 import os from 'node:os';
 import {Readable} from 'node:stream';
 import {run} from '../scripts/yuanxing.mjs';
-import {readWorkspace,registerProject,createWorkspaceHandler} from '../runtime/workspace.mjs';
+import {readWorkspace,registerProject,createWorkspaceHandler,workspaceTitleSync} from '../runtime/workspace.mjs';
 import {flowEntries,createPreviewQueue} from '../runtime/player.mjs';
 import {validate,exportSubset,removeNodes,moduleNodes,recycleNodes} from '../runtime/core.mjs';
 
@@ -120,4 +120,42 @@ test('一个复杂缩略图用完本帧时间后，下一张等到下一帧，�
   assert.deepEqual(mounted,['a']);
   queue.remove('b');callback();
   assert.deepEqual(mounted,['a','c']);
+});
+
+test('项目改名同步登记与原型，保留其他配置，锁冲突不写入且可改回',async t=>{
+  const dir=await fixture(t),file=path.join(dir,'workspace.json'),root=path.join(dir,'demo');
+  await run(['init',root,'--template','iteration','--name','原标题']);
+  await registerProject(file,{id:'demo',title:'展示名',root});
+  const handler=createWorkspaceHandler(file,'session'),url='/p/demo/api/project';
+  const load=async()=> (await request(handler,url)).json();
+  const name=async()=> (await request(handler,'/api/projects')).json().projects[0].title;
+  const save=data=>request(handler,url,{method:'PUT',data});
+  const data=await load();data.model.modules[0].title='修改模块';assert.equal((await save(data)).status,200);
+  assert.equal(await name(),'展示名');
+  const next=await load();next.model.title='新名称';
+  await fs.writeFile(file+'.lock','busy');assert.notEqual((await save(next)).status,200);
+  assert.equal((await load()).model.title,'原标题');assert.equal(await name(),'展示名');
+  await fs.unlink(file+'.lock');assert.equal((await save(next)).status,200);
+  assert.equal(await name(),'新名称');assert.equal((await load()).model.title,'新名称');
+  const restored=await load();restored.model.title='原标题';assert.equal((await save(restored)).status,200);
+  assert.equal(await name(),'原标题');assert.equal((await readWorkspace(file)).projects[0].id,'demo');
+});
+
+test('Agent 按项目目录同步登记名，工作区不匹配时不落盘',async t=>{
+  const dir=await fixture(t),file=path.join(dir,'workspace.json'),root=path.join(dir,'demo');
+  await run(['init',root,'--name','原名']);
+  const base=path.join(root,'artifact/workbench.json'),next=path.join(dir,'next.json');
+  const model=JSON.parse(await fs.readFile(base,'utf8'));model.title='新名';
+  await fs.writeFile(next,JSON.stringify(model));
+  const apply=()=>run(['apply','--root',root,'--base',base,'--model',next,'--workspace',file]);
+  await assert.rejects(apply());
+  assert.equal(JSON.parse(await fs.readFile(base,'utf8')).title,'原名');
+  await registerProject(file,{id:'demo',root});
+  await fs.writeFile(path.join(dir,'launcher.json'),JSON.stringify({workspace:file}));
+  assert.equal(typeof await workspaceTitleSync(undefined,root,dir),'function');
+  assert.equal(await workspaceTitleSync(undefined,dir,dir),undefined);
+  await apply();
+  assert.equal((await readWorkspace(file)).projects[0].title,'新名');
+  assert.equal(JSON.parse(await fs.readFile(base,'utf8')).title,'新名');
+  assert.match(await fs.readFile(path.join(root,'需求.md'),'utf8'),/^# 原名/);
 });

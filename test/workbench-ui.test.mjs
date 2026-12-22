@@ -155,3 +155,117 @@ test('画布图片节点不显示替换图片按钮；进入详情把缩放工�
   await context.action('close-guide');
   assert.equal(guideDialog.open,false);
 });
+
+test('左右栏拖动方向相反，宽度限制、键盘调整、双击恢复和本地记忆',()=>{
+  const prefs={},values={},handles=[];
+  const layout={append:el=>handles.push(el),style:{setProperty:(k,v)=>values[k]=v,removeProperty:k=>delete values[k]},classList:{add(){},remove(){}}};
+  const state={document:{createElement:()=>({setAttribute(){},setPointerCapture(){}})},localStorage:{getItem:k=>prefs[k],setItem:(k,v)=>prefs[k]=v},
+    $:sel=>sel==='.layout'?layout:{offsetWidth:250},resizePage(){}};
+  const context=vm.createContext(state);
+  vm.runInContext(app.slice(app.indexOf('function installPanelHandles(){'),app.indexOf('function installControlTooltips(){')),context);
+  context.installPanelHandles();
+  for(const h of handles){
+    h.onpointerdown({pointerId:1,button:0,clientX:300,preventDefault(){}});
+    h.onpointermove({pointerId:1,clientX:320});h.onlostpointercapture();
+  }
+  assert.equal(values['--preferred-sidebar'],'270px');assert.equal(values['--preferred-inspector'],'230px');
+  handles[0].onkeydown({key:'End',preventDefault(){},stopPropagation(){}});assert.equal(values['--preferred-sidebar'],'440px');
+  handles[1].ondblclick();assert.equal(values['--preferred-inspector'],undefined);
+  assert.deepEqual(JSON.parse(prefs['yuanxing-panel-widths']),{sidebar:440});
+});
+
+test('目录单击零延迟定位、原地复用支持双击改名，键盘打开、搜索和选中跟随',async t=>{
+  const {createLibrary}=await import('../runtime/library.mjs');
+  const previous=globalThis.document;
+  t.after(()=>{if(previous===undefined)delete globalThis.document;else globalThis.document=previous;});
+  function el(tag){
+    const item={tag,children:[],className:'',dataset:{},attrs:{},textContent:'',
+      append(...args){for(const child of args){if(typeof child==='string')continue;this.children.push(child);child.parentElement=this;}},
+      replaceChildren(){this.children=[];},setAttribute(k,v){this.attrs[k]=v;},removeAttribute(k){delete this.attrs[k];},
+      matches(sel){return sel.startsWith('.')?this.className.split(' ').includes(sel.slice(1)):sel===this.tag;},
+      closest(sel){return this.matches(sel)?this:this.parentElement?.closest(sel);},
+      querySelectorAll(sel){const target=sel.split(' ').at(-1);return this.children.flatMap(c=>[...(c.matches(target)?[c]:[]),...c.querySelectorAll(sel)]);},
+      querySelector(sel){return this.querySelectorAll(sel)[0]||null;},click(){this.onclick({detail:0});},scrollIntoView(){this.scrolled=true;}};
+    item.classList={toggle(k,on){const classes=new Set(item.className.split(' ').filter(Boolean));if(on)classes.add(k);else classes.delete(k);item.className=[...classes].join(' ');}};
+    return item;
+  }
+  globalThis.document={createElement:el,createElementNS:(_,tag)=>el(tag),activeElement:{}};
+  const nav=el('nav'),actions=[],model={modules:[{id:'a',title:'销售'},{id:'b',title:'服务'}],nodes:[{id:'x',module:'a',kind:'html',title:'列表'},{id:'y',module:'b',kind:'html',title:'详情'}]};
+  let activeModule='a',selected=null;
+  const library=createLibrary({getModel:()=>model,getModule:()=>activeModule,getSelected:()=>selected,rename:(table,id)=>actions.push('rename '+table+' '+id),
+    locateNode:id=>{actions.push('locate '+id);selected={type:'node',id};library.syncSelection();},
+    openPage:id=>actions.push('open '+id),
+    selectModule:id=>{actions.push('switch '+id);activeModule=id;library.renderSidebar(nav);}});
+  library.renderSidebar(nav);
+  const folds=nav.querySelectorAll('.library-fold'),pages=nav.querySelectorAll('.library-pages');
+  assert.equal(pages[1].hidden,true);folds[1].click();assert(pages.every(p=>!p.hidden));assert.deepEqual(actions,[]);
+  const second=nav.querySelectorAll('.state')[1],module=nav.querySelectorAll('.module')[1];
+  // 单击零延迟响应，且原地复用按钮节点，双击改名不丢目标。
+  second.onclick({detail:1});assert.equal(actions.at(-1),'locate y');
+  second.onclick({detail:2});assert.equal(actions.at(-1),'rename nodes y');
+  module.onclick({detail:1});assert.equal(actions.at(-1),'switch b');
+  assert.equal(nav.querySelectorAll('.module')[1],module);
+  module.onclick({detail:2});assert.equal(actions.at(-1),'rename modules b');
+  second.click();assert.equal(actions.at(-1),'open y');
+  assert.equal(nav.querySelectorAll('.library-module-row')[1].attrs['aria-current'],'true');
+  assert.equal(nav.querySelectorAll('.library-module-row')[0].attrs['aria-current'],undefined);
+  folds[1].click();selected={type:'node',id:'y'};library.syncSelection(true);assert(!pages[1].hidden&&second.scrolled);
+  const search=nav.querySelector('.library-search'),key=key=>search.onkeydown({key,preventDefault(){},stopPropagation(){}});
+  search.value='服务';search.oninput();assert(nav.querySelector('mark'));key('ArrowDown');key('Enter');assert.equal(actions.at(-1),'switch b');
+  search.value='详情';search.oninput();key('ArrowUp');key('Enter');assert.equal(actions.at(-1),'open y');
+  key('Escape');assert.equal(search.value,'');assert.equal(nav.querySelector('.library-modules').hidden,false);
+});
+
+test('重命名支持回车、取消与失焦，保留稳定标识，不接受空名称或只读修改',()=>{
+  let input,writes=0;
+  const state={model:{title:'项目',modules:[{id:'m',title:'模块'}],nodes:[{id:'n',title:'页面'}]},
+    documentMode:false,documentView:{render(){state.refreshed=true;}},readonly:false,conflict:false,current:null,inputGroup:null,innerWidth:960,innerHeight:600,
+    document:{createElement(){return {style:{},setAttribute(){},remove(){},focus(){},select(){}};},body:{append(el){input=el;}}},
+    edit(fn){writes++;fn(state.model);},sidebar(){},renderInspector(){},drawLines(){},notice(){},$:()=>({children:[]})};
+  const context=vm.createContext(state);
+  vm.runInContext(app.slice(app.indexOf('function renameTitle('),app.indexOf('let projectPicker,')),context);
+  const anchor={getBoundingClientRect:()=>({top:18,left:12,width:100,height:26})};
+  const key=(key,isComposing=false)=>input.onkeydown({key,isComposing,preventDefault(){},stopPropagation(){}});
+  context.renameTitle('nodes','n',anchor);input.value='详情';key('Enter',true);assert.equal(writes,0);
+  key('Enter');input.onblur();assert.equal(writes,1);assert.deepEqual(state.model.nodes[0],{id:'n',title:'详情'});
+  context.renameTitle('modules','m',anchor);input.value='总览';key('Escape');assert.equal(state.model.modules[0].title,'模块');
+  context.renameTitle('modules','m',anchor);input.value='总览';input.onblur();assert.equal(state.model.modules[0].title,'总览');
+  context.renameTitle(null,null,anchor);input.value='  ';key('Enter');assert.equal(state.model.title,'项目');
+  state.documentMode=true;context.renameTitle(null,null,anchor);input.value='新项目';key('Enter');assert(state.refreshed);
+  input=null;state.readonly=true;context.renameTitle(null,null,anchor);assert.equal(input,null);
+});
+
+test('重做使用撤销路径的水平镜像，项目改名按钮独立于下拉选择',async()=>{
+  const html=await readFile(new URL('../runtime/index.html',import.meta.url),'utf8');
+  const icon=action=>html.split('data-action="'+action+'"')[1].split('</button>')[0];
+  assert.equal(icon('redo').match(/ d="([^"]+)"/)[1],icon('undo').match(/ d="([^"]+)"/)[1]);
+  assert(icon('redo').includes('scale(-1 1)'));
+  assert(html.includes('id="project-select" hidden></div><button id="rename-project"'));
+  assert(!app.includes('bindRename(projectSelect.trigger)'));
+});
+
+test('项目、模块和页面改名沿用标题占位，跟随侧栏调整，不让长标题向右溢出',()=>{
+  for(const table of [null,'modules','nodes']){
+    let editor,resize,released=false,hidden=false;
+    const title='联络中心 1.10 · 按需速览与内容反馈';
+    const anchor={
+      getBoundingClientRect:()=>({top:40,left:28,width:148,height:32}),
+      closest:()=>({}),parentElement:{},offsetLeft:24,offsetWidth:148,
+      before(input){editor=input;},
+      classList:{add(){hidden=true;},remove(){hidden=false;}}
+    };
+    const state={
+      model:{title,modules:[{id:'item',title}],nodes:[{id:'item',title}]},readonly:false,conflict:false,
+      document:{createElement:()=>({style:{},classList:{add(){}},setAttribute(){},remove(){},focus(){},scrollLeft:80,
+        setSelectionRange(start,end,direction){assert.deepEqual([start,end,direction],[0,title.length,'backward']);}})},
+      ResizeObserver:class{constructor(fn){resize=fn;}observe(){}disconnect(){released=true;}}
+    };
+    vm.runInContext(app.slice(app.indexOf('function renameTitle('),app.indexOf('let projectPicker,')),vm.createContext(state));
+    state.renameTitle(table,'item',anchor);
+    assert.equal(hidden,true);assert.equal(editor.scrollLeft,0);
+    assert.deepEqual(editor.style,{left:'24px',width:'148px'});
+    anchor.offsetWidth=92;resize();assert.equal(editor.style.width,'92px');
+    editor.onkeydown({key:'Escape',preventDefault(){},stopPropagation(){}});
+    assert.equal(hidden,false);assert.equal(released,true);
+  }
+});

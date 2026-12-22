@@ -396,14 +396,14 @@ export function snapNodeGroup(nodes,ids,delta,tolerance=8){
   return {positions:members.map(n=>({id:n.id,x:n.x+moveX,y:n.y+moveY})),guides:Object.values(best).map(item=>item.guide)};
 }
 export function moveCanvasNodes(model,moduleId,positions){
-  const visible=moduleNodes(model,moduleId),byId=new Map(visible.map(n=>[n.id,n])),deltas=new Map();
+  const connections=overviewEdges(model),visible=moduleNodes(model,moduleId,connections),byId=new Map(visible.map(n=>[n.id,n])),deltas=new Map();
   // 默认引用位置依赖本模块边界；移动前固定其画布坐标，避免未选引用被带着走。
   for(const n of visible.filter(n=>n.reference)){model.referencePositions??={};model.referencePositions[moduleId]??={};model.referencePositions[moduleId][n.id]??={x:n.x,y:n.y};}
   for(const position of positions){const n=byId.get(position.id);if(!n||![position.x,position.y].every(value=>Number.isFinite(value)))continue;
     const dx=position.x-n.x,dy=position.y-n.y;if(!dx&&!dy)continue;deltas.set(n.id,[dx,dy]);
     if(isBranch(n)&&positions.length===1){
       const center=[position.x+8,position.y+8],blocked=visible.some(other=>other.id!==n.id&&!isBranch(other)&&center[0]>other.x-12&&center[0]<other.x+canvasNodeWidth(other)+12&&center[1]>other.y-12&&center[1]<other.y+canvasNodeHeight(other)+12);
-      const next=visible.map(other=>other.id===n.id?{...other,x:position.x,y:position.y}:other),incident=overviewEdges(model).filter(edge=>edge.from===n.id||edge.to===n.id);
+      const next=visible.map(other=>other.id===n.id?{...other,x:position.x,y:position.y}:other),incident=connections.filter(edge=>edge.from===n.id||edge.to===n.id);
       if(blocked||routeConnections(next,incident,{scope:'branch-move-preview'}).some(line=>line.route.blocked)){deltas.delete(n.id);continue;}
     }
     if(n.reference)model.referencePositions[moduleId][n.id]={x:position.x,y:position.y};
@@ -421,9 +421,10 @@ export function moveCanvasNodes(model,moduleId,positions){
   }
   // 整组平移时，组内手动折点和文字一起平移；单独移动一端时，尽量保持中间已调折点不变，只衔接端点邻段。
   if(!deltas.size)return [];
-  const movedById=new Map(moduleNodes(model,moduleId).map(n=>[n.id,n]));
+  // 常规自动线无需重建节点索引。仅在手工折线需要修正端点时计算。
+  let movedById;
   const owners=new Map(model.edges.map(edge=>[edge.id,edge]));
-  for(const edge of overviewEdges(model)){
+  for(const edge of connections){
     const a=deltas.get(edge.from),b=deltas.get(edge.to),owner=owners.get(edge.id);
     if(!owner||!a&&!b)continue;
     if(a&&b&&a[0]===b[0]&&a[1]===b[1]){
@@ -432,6 +433,7 @@ export function moveCanvasNodes(model,moduleId,positions){
       continue;
     }
     if(Array.isArray(owner.waypoints)&&owner.waypoints.length>=2&&(!owner.lineType||owner.lineType==='polyline')){
+      movedById??=new Map(moduleNodes(model,moduleId,connections).map(n=>[n.id,n]));
       const fromNode=movedById.get(edge.from),toNode=movedById.get(edge.to);
       if(fromNode&&toNode){
         const [fromSide,toSide]=connectionDirections(owner,fromNode,toNode);
@@ -684,6 +686,7 @@ export function placeConnectionLabels(lines,nodes,measure=text=>Array.from(text)
 }
 export function restoreView(model,saved) {
   if(!saved||typeof saved!=='object')return null;
+  if(saved.view==='prototype'&&model.showPrototype===false)saved={...saved,view:'review',current:null,activeFlow:null,flowContext:null,camera:null};
   const validCamera=value=>value&&[value.x,value.y,value.scale].every(Number.isFinite)&&value.scale>0&&value.scale<=4;
   const moduleId=model.modules.some(m=>m.id===saved.moduleId)?saved.moduleId:model.entryModule||model.modules[0]?.id;
   const current=model.nodes.some(n=>n.id===saved.current&&!isDeletedNode(model,n)&&!isBranch(n))?saved.current:null;
@@ -790,6 +793,7 @@ export function validate(model) {
     if(!Array.isArray(model.groups))errors.push('编组格式不正确');
     else {const groupIds=new Set();for(const group of model.groups){if(!group.id||groupIds.has(group.id)||!modules.has(group.module)||!Array.isArray(group.nodes)||group.nodes.length<2||new Set(group.nodes).size!==group.nodes.length||group.nodes.some(id=>!ids.has(id)))errors.push('编组关联页面不正确');groupIds.add(group.id);}}
   }
+  if(model.showPrototype!==undefined&&typeof model.showPrototype!=='boolean')errors.push('showPrototype 必须是布尔值');
   for(const field of ["flows","experiences"])if(model[field]!==undefined){
     const seen=new Set();if(!Array.isArray(model[field]))errors.push('体验流程格式不正确');
     else for(const flow of model[field]){if(!flow.id||seen.has(flow.id)||typeof flow.title!=='string'||!ids.has(flow.entry)||isBranch(nodeMap.get(flow.entry))||flow.context!==undefined&&!isFlowContext(flow.context))errors.push('体验流程入口或条件不正确');seen.add(flow.id);}
@@ -813,7 +817,7 @@ export function overviewEdges(model) {
   return out;
 }
 // 只按画布上实际看到的端点归组。播放、批注和条件始终使用原始边标识。
-export const connectionKey=({from,to})=>JSON.stringify(from<to?[from,to]:[to,from]);
+export const connectionKey=({from,to})=>from<to?from+'\0'+to:to+'\0'+from;
 function dropConnections(model,ids) {
   const removed=new Set(ids);
   model.edges=model.edges.filter(edge=>!removed.has(edge.id));
@@ -917,13 +921,13 @@ export function removeCanvasNodes(model,moduleId,ids){
   if(model.groups)model.groups=model.groups.map(group=>group.module===moduleId?{...group,nodes:group.nodes.filter(id=>!references.has(id))}:group).filter(group=>group.nodes.length>1);
   removeNodes(model,model.nodes.filter(n=>n.module===moduleId&&selected.has(n.id)).map(n=>n.id));
 }
-export function moduleNodes(model, moduleId) {
+export function moduleNodes(model, moduleId,connections=overviewEdges(model)) {
   const own = [], ownIds = new Set(), byId = new Map();
   for(const n of model.nodes){
     byId.set(n.id,n);
     if(n.module === moduleId&&!isDeletedNode(model,n)&&n.overview!==false&&n.canvas!==false){own.push(n);ownIds.add(n.id);}
   }
-  const refs = [...new Set(overviewEdges(model).filter(e=>ownIds.has(e.from) && !ownIds.has(e.to)).map(e=>e.to))];
+  const refs = [...new Set(connections.filter(e=>ownIds.has(e.from) && !ownIds.has(e.to)).map(e=>e.to))];
   let y=60;const x=Math.max(500,...own.map(n=>n.x+canvasNodeWidth(n)+80));
   return [...own, ...refs.map(id=>{const n=byId.get(id),position=model.referencePositions?.[moduleId]?.[id],r={...n,x:position?.x??x,y:position?.y??y,reference:true};y+=canvasNodeHeight(n)+70;return r;})];
 }
@@ -1028,23 +1032,76 @@ export function adaptCanvasLayout(model,moduleId,{seeds=[],edgeId,direction}={})
   return {moved};
 }
 export class History {
-  constructor({maxEntries=100,maxBytes=8*1024*1024,now=Date.now}={}){this.past=[];this.maxEntries=maxEntries;this.maxBytes=maxBytes;this.now=now;this.sizes=new WeakMap();this.group=null;}
+  constructor({maxEntries=100,maxBytes=8*1024*1024,now=Date.now}={}){this.past=[];this.future=[];this.maxEntries=maxEntries;this.maxBytes=maxBytes;this.now=now;this.sizes=new WeakMap();this.group=null;}
   get bytes(){return this.past.reduce((sum,snapshot)=>sum+(this.sizes.get(snapshot)||0),0);}
   push(model,{group=null}={}){
-    const time=this.now();if(group&&this.group?.id===group&&this.past.at(-1)===this.group.snapshot&&time-this.group.time<350){this.group.time=time;return;}
+    this.future=[];const time=this.now();if(group&&this.group?.id===group&&this.past.at(-1)===this.group.snapshot&&time-this.group.time<350){this.group.time=time;return;}
     const text=JSON.stringify(model),snapshot=JSON.parse(text);this.sizes.set(snapshot,text.length*2);this.past.push(snapshot);
     while(this.past.length>1&&(this.past.length>this.maxEntries||this.bytes>this.maxBytes))this.past.shift();
     // 单个状态已超过预算时也不无限保留；此时仍可继续编辑和保存。
     if(this.bytes>this.maxBytes)this.past=[];
     this.group=group&&this.past.length?{id:group,time,snapshot}:null;
   }
-  undo(model){this.group=null;return this.past.length?this.past.pop():model;}
+  // 位置调整只记录实际发生变化的字段。结构变化仍走完整快照。
+  compactMove(model){
+    const old=this.past.at(-1);
+    if(!old||old.layoutDelta||!old.nodes||!old.edges)return;
+    const fields=[];
+    for(const [table,keys] of [['nodes',['x','y']],['edges',['waypoints','labelPosition']]]){
+      const rows=model[table];
+      if(rows.length!==old[table].length)return;
+      for(let i=0;i<rows.length;i++){
+        const before=old[table][i],after=rows[i];
+        if(before.id!==after.id)return;
+        for(const key of keys)if(JSON.stringify(before[key])!==JSON.stringify(after[key]))fields.push([table,before.id,key,before[key]]);
+      }
+    }
+    if(JSON.stringify(old.referencePositions)!==JSON.stringify(model.referencePositions))fields.push([null,null,'referencePositions',old.referencePositions]);
+    if(!fields.length)return;
+    const entry={layoutDelta:fields};
+    this.sizes.set(entry,JSON.stringify(fields).length*2);
+    this.past[this.past.length-1]=entry;
+    if(this.group?.snapshot===old)this.group.snapshot=entry;
+  }
+  step(model,source,target){
+    this.group=null;
+    if(!source.length)return model;
+    const entry=source.pop();
+    let next=entry,reverse;
+    if(entry.layoutDelta){
+      next=clone(model);
+      const fields=[];
+      for(const [table,id,key,value] of entry.layoutDelta){
+        const owner=table?next[table].find(row=>row.id===id):next;
+        if(!owner)continue;
+        fields.push([table,id,key,owner[key]]);
+        if(value===undefined)delete owner[key];else owner[key]=clone(value);
+      }
+      reverse={layoutDelta:fields};
+    }else reverse=clone(model);
+    this.sizes.set(reverse,JSON.stringify(reverse).length*2);target.push(reverse);
+    let bytes=target.reduce((sum,item)=>sum+this.sizes.get(item),0);
+    while(target.length>this.maxEntries||bytes>this.maxBytes)bytes-=this.sizes.get(target.shift());
+    return next;
+  }
+  undo(model){return this.step(model,this.past,this.future);}
+  redo(model){return this.step(model,this.future,this.past);}
   rebase(base,remote){
-    const past=[];this.sizes=new WeakMap();
-    for(const snapshot of this.past){const next=mergeProject(base,snapshot,remote,{prefer:'remote'}).model;if(validate(next).length)continue;const size=JSON.stringify(next).length*2;this.sizes.set(next,size);past.push(next);}
+    const past=[];this.future=[];
+    const lookup=(m,table,id)=>table?m[table].find(row=>row.id===id):m;
+    for(const snapshot of this.past){
+      if(snapshot.layoutDelta){
+        const fields=snapshot.layoutDelta.filter(([table,id,key])=>{
+          const a=lookup(base,table,id),b=lookup(remote,table,id);
+          return a&&b&&JSON.stringify(a[key])===JSON.stringify(b[key]);
+        });
+        if(fields.length){const entry={layoutDelta:fields};past.push(entry);this.sizes.set(entry,JSON.stringify(fields).length*2);}
+        continue;
+      }
+      const next=mergeProject(base,snapshot,remote,{prefer:'remote'}).model;if(validate(next).length)continue;const size=JSON.stringify(next).length*2;this.sizes.set(next,size);past.push(next);}
     this.past=past;while(this.past.length&&(this.past.length>this.maxEntries||this.bytes>this.maxBytes))this.past.shift();this.group=null;
   }
-  clear(){this.past=[];this.group=null;}
+  clear(){this.past=[];this.future=[];this.group=null;}
 }
 const markdownCache=new Map();
 export function markdown(text, images={}, {sourceLines=false}={}) {
