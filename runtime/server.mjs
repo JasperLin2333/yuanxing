@@ -397,7 +397,7 @@ export async function createStore(root,{builder,validator,extension}={}){
       const lines=original.split('\n');lines.splice(record.index,0,record.raw);
       restored={text:lines.join('\n')};
     }
-    const patched=restored||patchDocumentSource(original,block,{...change,before:restore(change.before),value:restore(change.value)}),next=clone(actual.model),beforeVersions={},documentSources={},documentSourceVersions={},documentImagePaths={},keyChanges={};
+    const patched=restored||patchDocumentSource(original,block,{...change,before:restore(change.before),value:restore(change.value),right:restore(change.right)}),next=clone(actual.model),beforeVersions={},documentSources={},documentSourceVersions={},documentImagePaths={},keyChanges={};
     const prior=documentSourceBlocks(actual.model).filter(item=>item.path===block.path),after=documentSourceBlocks(next).filter(item=>item.path===block.path);
     const previousStarts={},previousTexts={},sourceLineShifts={};
     for(const item of prior){
@@ -410,8 +410,14 @@ export async function createStore(root,{builder,validator,extension}={}){
       const range=documentSourceRange(patched.text,item.section,item.omitHeading);
       const text=range.text;documentSourceVersions[key]=sha(text);
       if(!restored&&patched.removedLine===undefined){
-        const relativeLine=previousStarts[change.key]+change.line-previousStarts[oldKey];
-        if(relativeLine>=0&&text!==previousTexts[oldKey])updateDocumentAnchors(next,item,previousTexts[oldKey],text,relativeLine);
+        const relativeLine=(patched.anchorLine??(previousStarts[change.key]+change.line))-previousStarts[oldKey];
+        if(relativeLine>=0&&text!==previousTexts[oldKey]){
+          updateDocumentAnchors(next,item,previousTexts[oldKey],text,relativeLine);
+          if(patched.delta<0)updateDocumentAnchors(next,item,previousTexts[oldKey],text,relativeLine-patched.delta,relativeLine);
+        }
+      }
+      if(patched.delta){
+        sourceLineShifts[oldKey]={at:patched.insertAfter-previousStarts[oldKey],delta:patched.delta,offset:range.firstLine-previousStarts[oldKey]};
       }
       if(patched.removedLine!==undefined){
         const previousStart=previousStarts[oldKey];

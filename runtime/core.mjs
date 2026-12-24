@@ -1120,9 +1120,10 @@ export function markdown(text, images={}, {sourceLines=false}={}) {
   const lineAttribute=index=>sourceLines?` data-source-line="${index}"`:'';
   const inline=s=>{
     let result='',last=0;
-    for(const m of s.matchAll(/<span style="color:#d92d20">(.+?)<\/span>|!\[([^\]\n]*)\]\(([^)\n]+)\)|`([^`]+)`|\*\*(.+?)\*\*|\*([^*\n]+)\*/g)){
+    for(const m of s.matchAll(/<br>|<span style="color:#d92d20">(.+?)<\/span>|!\[([^\]\n]*)\]\(([^)\n]+)\)|`([^`]+)`|\*\*(.+?)\*\*|\*([^*\n]+)\*/g)){
       result+=escapeHTML(s.slice(last,m.index));
-      if(m[1]!==undefined)result+=`<span class="yx-important" data-yuanxing-important="true">${inline(m[1])}</span>`;
+      if(m[0]==='<br>')result+='<br data-doc-break>';
+      else if(m[1]!==undefined)result+=`<span class="yx-important" data-yuanxing-important="true">${inline(m[1])}</span>`;
       else if(m[3]!==undefined){const src=images[m[3]];(deps??=new Map()).set(m[3],src);result+=isImagePath(m[3])&&/^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/]+=*$/.test(src||'')?`<img src="${escapeHTML(src)}" alt="${escapeHTML(m[2])}" data-asset-path="${escapeHTML(m[3])}">`:`<span class="missing-image">${escapeHTML(m[2]||'图片')}（图片未载入）</span>`;}
       else if(m[4]!==undefined)result+=`<code>${escapeHTML(m[4])}</code>`;
       else if(m[5]!==undefined)result+=`<strong>${inline(m[5])}</strong>`;
@@ -1176,7 +1177,7 @@ export function readDescription(root, {important: includeImportant = true} = {})
     if(el.nodeType!==1||el.hasAttribute('data-upload-pending'))return '';
     const tag=el.tagName;
     if(tag==='IMG'){const path=el.getAttribute('data-asset-path');return isImagePath(path)?`![${(el.getAttribute('alt')??'图片').replace(/[\[\]\n]/g,'')}](${path})`:'';}
-    if(tag==='BR')return '\n';
+    if(tag==='BR')return el.hasAttribute('data-doc-break')?'<br>':'\n';
     if(tag==='SPAN'&&el.getAttribute?.('data-yuanxing-important')==='true')return important(children(el));
     if(tag==='STRONG'||tag==='B')return `**${children(el)}**`;
     if(tag==='EM'||tag==='I')return `*${children(el)}*`;

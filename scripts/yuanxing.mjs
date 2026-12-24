@@ -185,7 +185,7 @@ export async function run(args,{sessionToken}={}){
     }
     else{
       await fs.mkdir(path.join(root,'artifact/pages'),{recursive:true});await fs.mkdir(path.join(root,'artifact/assets'));
-      await fs.writeFile(path.join(root,'需求.md'),`# ${title}\n\n## 1. 背景与目标\n\n待补充需求背景、核心痛点与本期目标。\n\n## 2. 功能清单\n\n| 模块 | 功能点 | 说明 |\n| --- | --- | --- |\n| 主要流程 | 待补充 | 待补充 |\n\n## 3. 功能详情\n\n### 3.1 主要流程\n\n待补充交互流程与业务规则。\n`,{flag:'wx'});
+      await fs.writeFile(path.join(root,'需求.md'),`## 1. 需求背景\n\n待补充需求背景、核心痛点与本期目标。\n\n## 2. 功能清单\n\n| 模块 | 功能点 | 说明 |\n| --- | --- | --- |\n| 主要流程 | 待补充 | 待补充 |\n\n## 3. 功能详情\n\n### 3.1 主要流程\n\n待补充交互流程与业务规则。\n`,{flag:'wx'});
       await fs.writeFile(path.join(root,'artifact/workbench.json'),JSON.stringify({version:1,nodeStateVersion:1,title,showPrototype:false,entryModule:'main',modules:[{id:'main',title:'主要流程'}],nodes:[],edges:[],annotations:[],document:{version:1,blocks:[{id:'prd-main',type:'source',path:'需求.md'}]}},null,2)+'\n',{flag:'wx'});
     }
     if(template==='iteration'){const {migrateNodeState}=await import('../runtime/node-state.mjs');const file=path.join(root,'artifact/workbench.json'),model=migrateNodeState(JSON.parse(await fs.readFile(file,'utf8')));model.showPrototype=false;if(flags.name)model.title=flags.name;await fs.writeFile(file,JSON.stringify(model,null,2)+'\n');}

@@ -63,7 +63,7 @@ test('init 支持一步初始化需求文档并自动派生标识登记到工作
   const dir=await fixture(t),file=path.join(dir,'workspace.json'),first=path.join(dir,'客户回捞');
   await run(['init',first,'--workspace',file]);
   const prd=await fs.readFile(path.join(first,'需求.md'),'utf8');
-  assert(prd.includes('# 客户回捞'));
+  assert(!prd.includes('# 客户回捞'));
   const model=JSON.parse(await fs.readFile(path.join(first,'artifact/workbench.json'),'utf8'));
   assert.equal(model.title,'客户回捞');
   assert.deepEqual(model.document.blocks,[{id:'prd-main',type:'source',path:'需求.md'}]);
@@ -144,6 +144,8 @@ test('项目改名同步登记与原型，保留其他配置，锁冲突不写�
 test('Agent 按项目目录同步登记名，工作区不匹配时不落盘',async t=>{
   const dir=await fixture(t),file=path.join(dir,'workspace.json'),root=path.join(dir,'demo');
   await run(['init',root,'--name','原名']);
+  const original=await fs.readFile(path.join(root,'需求.md'),'utf8');
+  assert.match(original,/^## 1[.] 需求背景\n/);
   const base=path.join(root,'artifact/workbench.json'),next=path.join(dir,'next.json');
   const model=JSON.parse(await fs.readFile(base,'utf8'));model.title='新名';
   await fs.writeFile(next,JSON.stringify(model));
@@ -157,5 +159,5 @@ test('Agent 按项目目录同步登记名，工作区不匹配时不落盘',asy
   await apply();
   assert.equal((await readWorkspace(file)).projects[0].title,'新名');
   assert.equal(JSON.parse(await fs.readFile(base,'utf8')).title,'新名');
-  assert.match(await fs.readFile(path.join(root,'需求.md'),'utf8'),/^# 原名/);
+  assert.equal(await fs.readFile(path.join(root,'需求.md'),'utf8'),original);
 });

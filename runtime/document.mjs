@@ -257,7 +257,7 @@ export function collectSourceImportant(body,read=el=>el.textContent){
   return [...new Set(result)];
 }
 // 直接编辑只替换实际文字所在行或单元格，保留其余 Markdown、章节及原有空白。
-export function patchDocumentSource(text,block,{line,column,before,value,removeLine=false}) {
+export function patchDocumentSource(text,block,{line,column,before,value,removeLine=false,structure,right}) {
   const range=documentSourceRange(text,block.section,block.omitHeading),lines=range.text.split('\n');
   if(!Number.isInteger(line)||line<0||line>=lines.length||typeof before!=='string'||typeof value!=='string'||/[\r\n]/.test(value)||value.length>65536)throw new Error('文字修改位置或内容不正确');
   value=stripImportantMarkdown(value);
@@ -268,18 +268,59 @@ export function patchDocumentSource(text,block,{line,column,before,value,removeL
   [,prefix,field,suffix]=match;
   if(stripImportantMarkdown(field).replace(/\u00a0/g,' ').trim()!==stripImportantMarkdown(before).replace(/\u00a0/g,' ').trim()){const error=new Error('这段文字已在别处修改，当前输入已保留，请让 AI 合并。');error.status=409;throw error;}
   const globalLine=range.firstLine+line,heading=range.headings.find(item=>item.line===globalLine);
+  if(structure){
+    if(parts||removeLine||/^\s*\|.*\|\s*$/.test(raw))throw new Error('表格只能在单元格内换行');
+    const rows=text.split('\n'),cr=rows[globalLine].endsWith('\r')?'\r':'';
+    const item=raw.match(/^([ \t]*)([-*]|\d+\.)[ \t]+/);
+    const nextIndent=lines[line+1]?.match(/^([ \t]*)(?:[-*]|\d+\.)\s+/)?.[1];
+    let delta=0,anchorLine=globalLine,insertAfter=globalLine;
+    // 父项的下一条同级内容放在整棵子列表之后，保留子项原有的归属。
+    if(item&&nextIndent?.length>item[1].length){
+      if(structure!=='split'||!value)throw new Error('请保留带有子项的上级说明');
+      for(let i=line+1;i<lines.length;i++){
+        const child=lines[i].match(/^([ \t]*)(?:[-*]|\d+\.)\s+/);
+        if(!child||child[1].length<=item[1].length)break;
+        insertAfter++;
+      }
+    }
+    if(structure==='split'){
+      if(typeof right!=='string'||/[\r\n]/.test(right)||right.length>65536)throw new Error('新段落内容不正确');
+      if(heading&&!value.trim())throw new Error('请保留标题文字');
+      const marker=item?(item[2].endsWith('.')?(parseInt(item[2],10)+1)+'.':item[2]):'';
+      const lead=item?item[1]+marker+' ':'';
+      const first=prefix+(value||'<br>')+suffix.replace(/\r$/,'');
+      const end=rows[insertAfter].endsWith('\r')?'\r':'';
+      rows[globalLine]=first+cr;
+      if(!end&&text.includes('\r\n'))rows[insertAfter]+='\r';
+      rows.splice(insertAfter+1,0,lead+(stripImportantMarkdown(right)||'<br>')+end);
+      delta=1;
+    }else if(structure==='exit'&&item&&!value){
+      rows[globalLine]='<br>'+cr;
+    }else if(structure==='join'&&!item&&!heading){
+      let prev=line-1;
+      while(prev>=0&&!lines[prev].trim())prev--;
+      const paragraph=row=>row&&!/^\s*(?:#|\||[-*]\s|\d+\.\s|!\[|~~~|```)/.test(row);
+      if(!paragraph(lines[prev])||!paragraph(raw))throw new Error('只能合并相邻正文段落');
+      anchorLine=range.firstLine+prev;
+      const left=lines[prev].trimEnd();
+      rows.splice(anchorLine,line-prev+1,((left==='<br>'?'':left)+value||'<br>')+cr);
+      delta=prev-line;
+    }else throw new Error('不支持的段落操作');
+    return {text:rows.join('\n'),delta,anchorLine,insertAfter,rename:heading&&heading.title!==value?{before:heading.title,after:value}:null};
+  }
   if(!parts&&!value.trim()){
     const indent=row=>row?.match(/^(\s*)(?:[-*]|\d+\.)\s+/)?.[1].replace(/\t/g,'    ').length;
     if(indent(lines[line+1])>indent(raw))throw new Error('此项下还有子项，请保留上级说明或先移除子项');
   }
   if(removeLine){
-    if(value!==''||parts||heading||/^\s*\|.*\|\s*$/.test(raw))throw new Error('只能删除清空的正文段落或列表项');
+    if(heading&&block.section===heading.title)throw new Error('此标题用于定位引用章节，请先调整章节引用再删除');
+    if(value!==''||parts||/^\s*\|.*\|\s*$/.test(raw))throw new Error('只能删除清空的标题、正文段落或列表项');
     const originalLines=text.split('\n');
     originalLines.splice(globalLine,1);
     return {text:originalLines.join('\n'),rename:null,removedLine:globalLine};
   }
   if(parts){parts[column+1]=prefix+value+suffix;lines[line]=parts.join('|');}else lines[line]=prefix+value+suffix;
-  if(heading&&!value.trim())throw new Error('章节标题不能为空');
+  if(heading&&!value.trim())throw new Error('请用删除操作移除标题行');
   return {text:text.slice(0,range.start)+lines.join('\n')+text.slice(range.end),rename:heading&&heading.title!==value?{before:heading.title,after:value}:null};
 }
 export function ensureDocument(model) { return model.document ||= defaultDocument(model); }
@@ -325,10 +366,10 @@ export function moveDocumentBlock(model, id, containerId, beforeId) {
   target.blocks.splice(index,0,source.block);
   return true;
 }
-export function updateDocumentAnchors(model,source,oldText,newText,line){
+export function updateDocumentAnchors(model,source,oldText,newText,line,newLine=line){
   const before=oldText.split('\n'),after=newText.split('\n');
-  if(!before[line]||!after[line])return;
-  const from=documentAnchor(before[line]),to=documentAnchor(after[line]);
+  if(!before[line]||!after[newLine])return;
+  const from=documentAnchor(before[line]),to=documentAnchor(after[newLine]);
   if(from===to||before.filter(row=>documentAnchor(row)===from).length!==1)return;
   if(source.folded?.includes(from))source.folded=source.folded.map(name=>name===from?to:name);
   walkDocument(model.document.blocks,item=>{
@@ -635,11 +676,60 @@ export function createDocumentView(host) {
   const reportSourceError=error=>host.notice(error.message,[['重试',()=>flushSources().catch(reportSourceError)]],'save');
   const emptyText=editor=>!(editor.textContent||'').replace(/[\s\u200b\ufeff]/g,'')&&!editor.querySelector('img,video,audio,iframe,svg,canvas,hr,[contenteditable="false"]');
   const removeKey=event=>['Backspace','Delete'].includes(event.key)&&!event.isComposing&&event.keyCode!==229&&!event.altKey&&!event.ctrlKey&&!event.metaKey&&!event.shiftKey;
+  // 结构编辑先移动 DOM 和光标，写盘沿用同一条保存队列，连续输入不等待网络。
+  function queueStructure(binding,change){
+    drafts.delete(binding);
+    drafts.set({target:binding},change);
+    clearTimeout(sourceTimer);
+    flushSources().catch(reportSourceError);
+  }
+  function setCaret(editor,node=editor,offset=0){
+    editor.focus({preventScroll:true});
+    const range=document.createRange();range.setStart(node,offset);range.collapse(true);
+    const selection=getSelection();selection.removeAllRanges();selection.addRange(range);
+    editor.scrollIntoView?.({block:'nearest'});
+  }
+  function insertBreak(editor,range){
+    range.deleteContents();
+    const br=el('br');br.setAttribute('data-doc-break','');
+    range.insertNode(br);
+    const tail=document.createRange();tail.selectNodeContents(editor);tail.setStartAfter(br);
+    if(!tail.toString()&&!tail.cloneContents().querySelector('br,img'))br.after(el('br'));
+    setCaret(editor,br.parentNode,[...br.parentNode.childNodes].indexOf(br)+1);
+    editor.oninput();
+  }
   function flushSources(){
     clearTimeout(sourceTimer);if(sourceFlight)return sourceFlight;
     sourceFlight=(async()=>{
       while(drafts.size){
-        const [binding,value]=drafts.entries().next().value;
+        const [entry,change]=drafts.entries().next().value;
+        const binding=entry.target||entry,value=entry.target?change.value:change;
+        if(entry.target){
+          const {structure,right,created,previous}=change;
+          const result=await host.saveSource({id:binding.id,key:binding.key,version:binding.version,line:binding.line,before:binding.before,value,structure,right});
+          const insertion=result.sourceLineShifts?.[binding.key];
+          for(const item of bindings){
+            if(item.version!==result.beforeVersions[item.key])continue;
+            const shift=result.sourceLineShifts?.[item.key];
+            if(shift){
+              const moves=item.line>shift.at||(shift.delta<0&&item.line===shift.at);
+              item.line+=(moves?shift.delta:0)-shift.offset;
+            }
+            item.key=result.keyChanges[item.key]||item.key;
+            item.version=result.documentSourceVersions[item.key];
+          }
+          if(created){
+            created.line=(insertion?insertion.at-insertion.offset:binding.line)+1;created.key=binding.key;created.version=binding.version;
+            bindings.add(created);
+          }
+          if(previous){
+            previous.before=change.merged;
+            bindings.delete(binding);
+          }else binding.before=value||'<br>';
+          for(const item of bindings)item.editor.dataset.sourceLine=String(item.line);
+          drafts.delete(entry);
+          continue;
+        }
         if(value===binding.before){drafts.delete(binding);continue;}
         const removeLine=value===null;
         if(removeLine){await Promise.resolve();binding.editor.contentEditable='false';}
@@ -648,7 +738,7 @@ export function createDocumentView(host) {
         try{result=await host.saveSource({id:binding.id,key:binding.key,version:binding.version,line:binding.line,column:binding.column,before:binding.before,value:value??'',removeLine});}
         catch(error){if(removeLine)binding.editor.contentEditable='true';throw error;}
         finally{binding.saving=false;}
-        for(const item of new Set([...bindings,...drafts.keys()])){
+        for(const item of new Set([...bindings,...[...drafts.keys()].filter(key=>!key.target)])){
           if(item.version!==result.beforeVersions[item.key])continue;
           const shift=result.sourceLineShifts?.[item.key];
           if(shift&&item.line===shift.removed)continue;
@@ -1082,7 +1172,7 @@ export function createDocumentView(host) {
       const id=JSON.stringify([block.id,path,occurrence]);paragraph.dataset.docImageFrame='true';paragraph.contentEditable='false';
       paragraph.replaceChildren(prototypeViewport(id,node,config,value=>fieldChanged(model=>{const target=findDocumentBlock(model,block.id)?.imageFrames?.[path];if(target)target.frameScale=value;})));
     }
-    const readClean=editor=>stripImportantMarkdown(host.read(editor));
+    const readClean=editor=>stripImportantMarkdown(host.read(editor)).replace(/\n/g,'<br>');
     let hadImportant=!!(block.important?.length||body.querySelector?.('[data-yuanxing-important="true"]'));
     const syncImportant=editor=>{
       const hasMarkedNow=!!editor?.querySelector?.('[data-yuanxing-important="true"]');
@@ -1097,16 +1187,20 @@ export function createDocumentView(host) {
         else delete target.important;
       });
     };
-    if(!host.readonly&&host.saveSource)for(const editor of body.querySelectorAll('[data-source-line]')){
-      if(editor.dataset.docImageFrame)continue;
+    const local=new Map();
+    function bind(editor,initial){
+      if(editor.dataset.docImageFrame)return;
       const line=Number(editor.dataset.sourceLine),column=editor.dataset.sourceColumn===undefined?undefined:Number(editor.dataset.sourceColumn);
       const rawLine=rawLines[line]||'',rawField=column===undefined?rawLine:rawLine.split('|')[column+1]||'';
       const hasLegacyImportant=rawField.includes(IMPORTANT_OPEN);
-      const binding={id:block.id,key,version:host.bundle().documentSourceVersions?.[key],line,column,before:hasLegacyImportant?host.read(editor):readClean(editor),editor};bindings.add(binding);
-      const canRemove=editor.matches('p,li');
+      const binding=initial||{id:block.id,key,version:host.bundle().documentSourceVersions?.[key],line,column,before:hasLegacyImportant?host.read(editor):readClean(editor),editor};
+      if(!initial)bindings.add(binding);
+      local.set(editor,binding);
+      const canRemove=editor.matches('p,li,h1,h2,h3,h4,h5,h6');
+      if(binding.before==='<br>')editor.querySelector('br')?.removeAttribute('data-doc-break');
       editable(editor,()=>{
         syncImportant(editor);
-        const value=canRemove&&emptyText(editor)?null:readClean(editor);
+        const value=canRemove&&emptyText(editor)&&!editor.querySelector('br[data-doc-break]')?null:readClean(editor);
         if(!binding.saving&&value===binding.before){
           drafts.delete(binding);
           if(!drafts.size)clearTimeout(sourceTimer);
@@ -1115,17 +1209,100 @@ export function createDocumentView(host) {
         drafts.set(binding,value);clearTimeout(sourceTimer);
         if(value!==null)sourceTimer=setTimeout(()=>flushSources().catch(reportSourceError),550);
       },{inline:true});
-      if(canRemove){
-        const keydown=editor.onkeydown;
-        editor.onkeydown=event=>{
-          if(!removeKey(event)||!emptyText(editor)){keydown(event);return;}
+      editor.setAttribute('aria-multiline','true');
+      const empty=field=>emptyText(field)&&!field.querySelector('br[data-doc-break]');
+      function editLine(event,join=false){
+        const sel=getSelection();
+        if(!sel?.rangeCount)return;
+        const range=sel.getRangeAt(0);
+        if(!editor.contains(range.startContainer)||!editor.contains(range.endContainer))return;
+        const parentItem=editor.tagName==='SPAN'&&editor.parentElement?.tagName==='LI';
+        const list=parentItem||editor.tagName==='LI',heading=/^H[1-6]$/.test(editor.tagName);
+        if(join){
+          if(editor.tagName!=='P'||!range.collapsed)return;
+          const front=range.cloneRange();front.selectNodeContents(editor);front.setEnd(range.startContainer,range.startOffset);
+          if(front.toString()||front.cloneContents().querySelector('img,br[data-doc-break]'))return;
+          let prev=editor.previousElementSibling;
+          while(prev?.tagName==='BR')prev=prev.previousElementSibling;
+          const previous=local.get(prev);
+          if(!previous||prev.tagName!=='P'||prev.querySelector('img')||editor.querySelector('img'))return;
           event.preventDefault();event.stopPropagation();
-          syncImportant(editor);
-          drafts.set(binding,null);flushSources().catch(reportSourceError);
-        };
+          const value=empty(editor)?'':readClean(editor);
+          if(empty(prev))prev.replaceChildren();
+          const offset=prev.childNodes.length;
+          if(value)prev.append(...editor.childNodes);
+          while(editor.previousElementSibling?.tagName==='BR')editor.previousElementSibling.remove();
+          editor.onblur=null;editor.remove();local.delete(editor);
+          if(!prev.childNodes.length)prev.append(el('br'));
+          syncImportant(prev);
+          queueStructure(binding,{structure:'join',previous,value,merged:readClean(prev)||'<br>'});
+          setCaret(prev,prev,offset);
+          return;
+        }
+        event.preventDefault();event.stopPropagation();
+        if(event.shiftKey||event.inputType==='insertLineBreak'||column!==undefined){
+          insertBreak(editor,range);return;
+        }
+        if(parentItem){
+          const prefix=range.cloneRange();prefix.selectNodeContents(editor);prefix.setEnd(range.startContainer,range.startOffset);
+          if(!prefix.toString().trim())return;
+        }
+        if(list&&empty(editor)){
+          const parent=editor.parentNode,tail=parent.cloneNode(false),paragraph=el('p');
+          while(editor.nextSibling)tail.append(editor.nextSibling);
+          paragraph.dataset.sourceLine=String(binding.line);paragraph.append(el('br'));
+          let container=parent;
+          while(container.parentElement?.tagName==='LI')container=container.parentElement.parentElement;
+          container.after(paragraph);if(tail.children.length)paragraph.after(tail);
+          editor.onblur=null;editor.remove();local.delete(editor);
+          if(!parent.children.length)parent.remove();
+          binding.editor=paragraph;bind(paragraph,binding);
+          queueStructure(binding,{structure:'exit',value:''});
+          setCaret(paragraph);return;
+        }
+        if(heading&&empty(editor))return;
+        const next=el(list?'li':'p');
+        if(!heading){
+          range.deleteContents();
+          range.setEnd(editor,editor.childNodes.length);
+          next.append(range.extractContents());
+          for(const field of [editor,next]){
+            for(const child of field.querySelectorAll('strong,em,span,code'))if(!child.textContent&&!child.querySelector('img,br'))child.remove();
+          }
+        }
+        const value=empty(editor)?'':readClean(editor),right=empty(next)?'':readClean(next);
+        if(!value)editor.replaceChildren(el('br'));
+        if(!right)next.replaceChildren(el('br'));
+        next.dataset.sourceLine=String(binding.line+1);
+        if(heading&&editor.parentElement.classList.contains('doc-topic')){
+          const details=editor.parentElement.nextElementSibling;
+          if(details?.classList.contains('doc-rules')){
+            if(details.hidden)editor.parentElement.querySelector('.doc-fold')?.click();
+            details.prepend(next);
+          }else editor.parentElement.after(next);
+        }else if(parentItem)editor.parentElement.after(next);
+        else editor.after(next);
+        const created={id:block.id,key:binding.key,version:binding.version,line:binding.line+1,before:right||'<br>',editor:next};
+        bind(next,created);syncImportant(editor);
+        queueStructure(binding,{structure:'split',value,right,created});
+        setCaret(next);
       }
+      editor.onkeydown=event=>{
+        if(event.isComposing||event.keyCode===229)return;
+        if(event.key==='Enter'){editLine(event);return;}
+        if(!removeKey(event))return;
+        if(event.key==='Backspace')editLine(event,true);
+        if(event.defaultPrevented||!canRemove||!empty(editor))return;
+        event.preventDefault();event.stopPropagation();
+        syncImportant(editor);drafts.set(binding,null);flushSources().catch(reportSourceError);
+      };
+      editor.onbeforeinput=event=>{
+        if(event.isComposing)return;
+        if(event.inputType==='insertParagraph'||event.inputType==='insertLineBreak')editLine(event);
+      };
       editor.onblur=()=>{if(drafts.has(binding))flushSources().catch(reportSourceError);};
     }
+    if(!host.readonly&&host.saveSource)for(const editor of body.querySelectorAll('[data-source-line]'))bind(editor);
     return body;
   }
   function prototypeViewport(id,node,block,resizeFrame){

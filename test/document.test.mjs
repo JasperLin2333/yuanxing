@@ -150,7 +150,7 @@ test('清空引用正文的段落或列表项可删除原行，后续引用坐�
     id:'source-copy',key:copyKey,version:saved.documentSourceVersions[copyKey],removeLine:true
   }));
   assert.equal(await fs.readFile(path.join(f.root,'需求.md'),'utf8'),text.replace('- 待删除\r\n紧随其后的段落\r\n',''));
-  assert.throws(()=>patchDocumentSource(text,f.block,{line:0,before:'功能',value:'',removeLine:true}),/只能删除/);
+  assert.throws(()=>patchDocumentSource(text,f.block,{line:0,before:'功能',value:'',removeLine:true}),/调整章节引用/);
   assert.throws(()=>patchDocumentSource('## 功能\n| 标题 | 说明 |\n| --- | --- |',f.block,{line:1,column:1,before:'说明',value:'',removeLine:true}),/只能删除/);
 });
 test('源文字保存接口写回 PRD，标题改名同步引用且重新加载有效',async t=>{
@@ -256,4 +256,56 @@ test('重点随正文校验，代码示例中的同名标题不干扰插图',asy
   const model={document:{blocks:[source,page]}},texts={[documentSourceKey(source)]:'## 详情\n新重点\n~~~\n## 详情\n~~~'};
   assert.match(documentReferenceIssues(model,texts).join(),/旧重点/);
   source.important=['新重点'];assert.deepEqual(documentReferenceIssues(model,texts),[]);
+});
+
+test('删除全文中的主标题和普通小标题，仅移除标题行，保留子章节与正文',()=>{
+  const text='# 项目\r\n## 1. 需求背景\r\n说明\r\n### 场景\r\n正文';
+  const first=patchDocumentSource(text,{},{line:0,before:'项目',value:'',removeLine:true});
+  assert.equal(first.removedLine,0);
+  assert.equal(first.text,text.slice(6));
+  const second=patchDocumentSource(first.text,{},{line:0,before:'1. 需求背景',value:'',removeLine:true});
+  assert.equal(second.text,'说明\r\n### 场景\r\n正文');
+});
+
+test('段落拆分与合并保留 CRLF、章节和后续引用坐标',async t=>{
+  const text='## 功能\r\n甲乙丙丁\r\n### 说明\r\n后文\r\n';
+  const f=await editableProject(t,text);
+  const split=await f.store.saveDocumentSource(f.change(1,'甲乙丙丁','甲乙',{structure:'split',right:'丙丁'}));
+  assert.equal(await fs.readFile(path.join(f.root,'需求.md'),'utf8'),text.replace('乙丙','乙\r\n丙'));
+  assert.deepEqual(split.sourceLineShifts[f.key],{at:1,delta:1,offset:0});
+  await f.store.saveDocumentSource(f.change(2,'丙丁','丙丁',{structure:'join',version:split.documentSourceVersions[f.key]}));
+  assert.equal(await fs.readFile(path.join(f.root,'需求.md'),'utf8'),text);
+});
+
+test('标题下新增正文，列表延续编号、缩进及空项退出，单元格换行保留表格',()=>{
+  const split=(text,before,value,right='')=>patchDocumentSource(text,{},{line:0,before,value,right,structure:'split'}).text;
+  assert.equal(split('## 背景','背景','背景'),'## 背景\n<br>');
+  assert.equal(split('  3. 规则','规则','规','则'),'  3. 规\n  4. 则');
+  assert.equal(split('- 范围','范围','范围'),'- 范围\n- <br>');
+  assert.equal(patchDocumentSource('- <br>',{},{line:0,before:'<br>',value:'',structure:'exit'}).text,'<br>');
+  const table=patchDocumentSource('| 甲乙 | 丙 |',{},{line:0,column:0,before:'甲乙',value:'甲<br>乙'}).text;
+  assert.equal(table,'| 甲<br>乙 | 丙 |');
+  assert.match(markdown(table),/甲<br data-doc-break>乙/);
+  assert.doesNotMatch(markdown('甲<br onclick="bad()">乙'),/<br onclick/);
+  assert.throws(()=>split('行','行','行','甲\n乙'),/新段落/);
+  assert.throws(()=>patchDocumentSource('## 章节\n正文',{},{line:1,before:'正文',value:'正文',structure:'join'}),/相邻正文/);
+});
+
+test('父列表项回车时子项保留在父项下，新增同级项的行号位于子树末尾',()=>{
+  const text='- 父项\n  - 子项\n    - 细节\n- 其他';
+  const result=patchDocumentSource(text,{},{line:0,before:'父项',value:'父项',right:'新增',structure:'split'});
+  assert.equal(result.text,'- 父项\n  - 子项\n    - 细节\n- 新增\n- 其他');
+  assert.equal(result.insertAfter,2);
+});
+
+test('合并段落后跟随第二段的插图定位到合并结果',async t=>{
+  const {documentAnchor}=await import('../runtime/document.mjs');
+  const {root,model}=await project(t),source={id:'s',type:'source',path:'需求.md'};
+  model.document={version:1,blocks:[source,{id:'p',type:'prototype',node:'detail',placement:{source:'s',after:documentAnchor('乙')}}]};
+  await fs.writeFile(path.join(root,'需求.md'),'## 标题\n甲\n\n乙\n');
+  await fs.writeFile(path.join(root,'artifact/workbench.json'),JSON.stringify(model));
+  const store=await createStore(root),bundle=await store.load(),key=documentSourceKey(source);
+  const next=await store.saveDocumentSource({id:'s',key,version:bundle.documentSourceVersions[key],line:3,before:'乙',value:'乙',structure:'join'});
+  assert.equal(next.model.document.blocks[1].placement.after,documentAnchor('甲乙'));
+  assert.equal(await fs.readFile(path.join(root,'需求.md'),'utf8'),'## 标题\n甲乙\n');
 });
