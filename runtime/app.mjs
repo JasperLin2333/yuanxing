@@ -223,7 +223,7 @@ function saveStatus(failed=false){
   if(el.textContent==='已保存')fadeStatus=setTimeout(()=>el.classList.add('faded'),1800);
 }
 function updateHistoryButtons(){
-  document.querySelector('[data-action="undo"]').disabled=!history.past.length;
+  document.querySelector('[data-action="undo"]').disabled=!history.past.length&&!documentView.hasPendingChanges();
   document.querySelector('[data-action="redo"]').disabled=!history.future.length;
 }
 function edit(fn,render=true,group=null,{background=false}={}){if(readonly&&(!background||originalReadonly))return;history.push(model,{group});fn(model);if(!recycleOpen&&group?.startsWith('nudge:'))history.compactMove(model);dirty=true;updateHistoryButtons();scheduleSave();if(render)renderAll();}
@@ -276,6 +276,11 @@ async function saveDocumentText(change){
   sourceWrites++;saveStatus();let failed=true;
   try{
     const result=await writeDocumentText(change);
+    if(result.inverse&&!change.historyToken){
+      inputGroup=null;
+      history.push({sourceStep:result.inverse});
+      updateHistoryButtons();
+    }
     failed=false;
     if(result.restoreToken&&!conflict){
       const {id,key}=change,version=result.documentSourceVersions[key];
@@ -283,7 +288,7 @@ async function saveDocumentText(change){
         try{
           await documentView.flush();
           await saveDocumentText({id,key,version,restoreToken:result.restoreToken});
-          documentView.render();notice('已恢复正文行');
+          documentView.invalidateSource();documentView.render();notice('已恢复正文行');
         }catch(error){notice('恢复失败，原文可能已更新。'+error.message,[],'source');}
       }]],'restore');
     }
@@ -301,8 +306,48 @@ async function writeDocumentText(change){
   for(const [before,after] of Object.entries(data.keyChanges))if(before!==after){delete bundle.documentSources[before];delete bundle.documentSourceVersions[before];delete bundle.documentImagePaths[before];}
   const combined=mergeProject(baseline,model,data.model),changed=JSON.stringify(model)!==JSON.stringify(combined.model);baseModel=clone(data.model);revision=data.revision;
   if(combined.conflicts.length)showCollaborationConflict({model:data.model,revision,conflicts:combined.conflicts},model,baseline);
-  else{if(JSON.stringify(baseline)!==JSON.stringify(data.model))history.rebase(baseline,data.model);model=combined.model;bundle.model=model;dirty=JSON.stringify(model)!==JSON.stringify(baseModel);if(changed)pendingModelRender=true;if(dirty)scheduleSave();}
+  else{if(JSON.stringify(baseline)!==JSON.stringify(data.model))history.rebase(baseline,data.model,!!change.historyToken);model=combined.model;bundle.model=model;dirty=JSON.stringify(model)!==JSON.stringify(baseModel);if(changed)pendingModelRender=true;if(dirty)scheduleSave();}
   updateHistoryButtons();if(!conflict&&$('#message').dataset.kind==='save')$('#message').hidden=true;flushModelRender();return data;
+}
+// 正文与画布共用时间顺序。反向写回成功之前不移动历史游标。
+let historyQueue=Promise.resolve();
+function queueHistory(name){
+  historyQueue=historyQueue.then(async()=>{
+    if(readonly)return;
+    if(documentView.hasPendingChanges())await documentView.flush();
+    const stack=name==='undo'?history.past:history.future,entry=stack.at(-1);
+    if(!entry)return;
+    inputGroup=null;
+    if(entry.sourceStep){
+      const root=$('#document-view');
+      root.inert=true;
+      try{
+        const result=await saveDocumentText(entry.sourceStep);
+        history.completeSource(name,entry,result.inverse);
+        documentView.invalidateSource();
+        if($('#message').dataset.kind==='restore')closeNotice();
+      }finally{root.inert=false;}
+    }else{
+      model=history[name](model);bundle.model=model;dirty=true;selected=null;scheduleSave();
+    }
+    updateHistoryButtons();renderAll();
+  }).catch(error=>notice((name==='undo'?'撤销':'重做')+'失败：'+error.message,[],'source'));
+  return historyQueue;
+}
+function sourceHistoryEvent(event){
+  if(readonly||!documentMode||event.defaultPrevented||event.isComposing||!event.target.closest('[data-source-line]'))return;
+  let name;
+  if(event.type==='keydown'&&(event.ctrlKey||event.metaKey)&&!event.altKey&&event.key.toLowerCase()==='z')name=event.shiftKey?'redo':'undo';
+  if(event.inputType==='historyUndo')name='undo';
+  if(event.inputType==='historyRedo')name='redo';
+  if(name){event.preventDefault();queueHistory(name);}
+}
+function installSourceHistory(){
+  document.addEventListener('keydown',sourceHistoryEvent,true);
+  document.addEventListener('beforeinput',sourceHistoryEvent,true);
+  document.addEventListener('input',event=>{
+    if(event.target.closest('[data-source-line]'))updateHistoryButtons();
+  });
 }
 function sidebar(){
   $('#project-title').textContent=model.title;
@@ -1349,7 +1394,7 @@ async function copyHandoff(text){
 async function action(name){
   switch(name){case 'document':openDocument();break;case 'export-document':await exportFile('document');break;case 'developer-mode':toggleDeveloperMode();break;case 'open-guide':if($('#handoff-menu'))$('#handoff-menu').open=false;$('#guide-dialog')?.showModal();break;case 'close-guide':$('#guide-dialog')?.close();break;case 'handoff-copy':{const {snippet,context}=selectedHandoff();await copyHandoff(handoffPrompt(snippet,context));break;}case 'handoff-html':await copyHandoff(selectedHandoff().snippet.html);break;case 'handoff-download':{const {snippet,context}=selectedHandoff();download(handoffDocument(snippet,context),(context.title+'-片段.html').replace(/[\\/:*?"<>|]/g,'-'),'text/html');break;}case 'experience':if(devMode)toggleDeveloperMode(false);if(!experience)startExperience();break;case 'experience-exit':exitExperience();break;case 'replace-image':chooseImageReplacement($('#node-image-menu').dataset.node);break;case 'replace-current-image':chooseImageReplacement(current);break;case 'confirm-image-replacement':{const pending=pendingImageReplacement;if(readonly||!pending)break;$('#image-replace-dialog').close();pendingImageReplacement=null;if(node(pending.id)?.path!==pending.path){notice('当前图片已改变，请重新粘贴后替换。');break;}await upload(pending.files,{replacement:pending.id,expectedPath:pending.path});break;}case 'cancel-image-replacement':$('#image-replace-dialog').close();pendingImageReplacement=null;break;case 'export-menu':exportMenu();break;
     case 'redo':
-    case 'undo':if(!readonly&&(name==='undo'?history.past:history.future).length){inputGroup=null;model=history[name](model);bundle.model=model;dirty=true;selected=null;updateHistoryButtons();scheduleSave();renderAll();}break;
+    case 'undo':await queueHistory(name);break;
     case 'fit':fit();break;case 'zoom-in':zoom(1.15);break;case 'zoom-out':zoom(1/1.15);break;
     case 'panel-sidebar':togglePanel('sidebar');break;case 'panel-inspector':togglePanel('inspector');break;
     case 'toggle-lines':cancelConnection?.();linesHidden=!linesHidden;if(linesHidden&&selected?.type==='edge'){selected=null;renderInspector();drawLines();}renderLineVisibility();rememberView();break;
@@ -1743,6 +1788,6 @@ function startSourceSync(){
   window.addEventListener('pageshow',()=>{suspended=false;resume();});
   resume();
 }
-try{if(boot.bundle){bundle=boot.bundle;model=migrateNodeState(bundle.model);bundle.model=model;flowContext=clone(model.contextDefaults||{});baseModel=clone(model);}else await reload(false);loadedRuntimeVersion??=bundle.runtimeVersion;let restored=null;try{restored=restoreView(model,JSON.parse(localStorage.getItem(viewKey())||'null'));}catch{}moduleId=restored?.moduleId||model.entryModule||model.modules[0]?.id;current=restored?.current||null;selected=current?{type:'node',id:current}:null;if(restored){camera=restored.camera||camera;cameras=restored.cameras;flowContext=restored.flowContext;linesHidden=restored.linesHidden;documentView.restorePosition(restored.documentPosition);if(restored.view){documentMode=restored.view==='document';experience=restored.view==='prototype';}}if(model.showPrototype===false)experience=false;if(documentMode){documentView.enter();renderAll();}else if(experience){experience=false;startExperience(restored?.activeFlow||boot.flow);if(restored?.view==='prototype'&&restored.current){flowContext=restored.flowContext;openNode(restored.current,true,{asPage:true,restore:true});}}else{renderAll();if(!current&&!restored?.camera)fit();}viewReady=true;restoreRuntimeView();saveView();if(!originalReadonly)startSourceSync();}catch(error){notice('无法打开工作台：'+error.message,[['重试',()=>location.reload()]],'source');}finally{
+try{if(boot.bundle){bundle=boot.bundle;model=migrateNodeState(bundle.model);bundle.model=model;flowContext=clone(model.contextDefaults||{});baseModel=clone(model);}else await reload(false);loadedRuntimeVersion??=bundle.runtimeVersion;let restored=null;try{restored=restoreView(model,JSON.parse(localStorage.getItem(viewKey())||'null'));}catch{}moduleId=restored?.moduleId||model.entryModule||model.modules[0]?.id;current=restored?.current||null;selected=current?{type:'node',id:current}:null;if(restored){camera=restored.camera||camera;cameras=restored.cameras;flowContext=restored.flowContext;linesHidden=restored.linesHidden;documentView.restorePosition(restored.documentPosition);if(restored.view){documentMode=restored.view==='document';experience=restored.view==='prototype';}}if(model.showPrototype===false)experience=false;if(documentMode){documentView.enter();renderAll();}else if(experience){experience=false;startExperience(restored?.activeFlow||boot.flow);if(restored?.view==='prototype'&&restored.current){flowContext=restored.flowContext;openNode(restored.current,true,{asPage:true,restore:true});}}else{renderAll();if(!current&&!restored?.camera)fit();}viewReady=true;restoreRuntimeView();saveView();if(!originalReadonly){installSourceHistory();startSourceSync();}}catch(error){notice('无法打开工作台：'+error.message,[['重试',()=>location.reload()]],'source');}finally{
   document.getElementById('workbench-loading')?.remove();
 }

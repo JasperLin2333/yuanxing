@@ -115,3 +115,22 @@ test('打点不自动关闭，点击外部保存，Esc 保留原文，空白新�
   state.model.annotations.push({id:'b',text:''});state.openAnnotationEditor('b',{isNew:true});pointer({target:{closest:()=>null}});
   assert.equal(state.model.annotations.length,1);
 });
+
+test('正文快捷键先提交草稿再撤销，失焦后可重做，写回失败不丢历史',async()=>{
+  const history=new History(),listeners={},events=[],root={dataset:{}};
+  let pending=true,fail=false;
+  const context=vm.createContext({history,readonly:false,documentMode:true,inputGroup:null,
+    document:{addEventListener(name,fn){listeners[name]=fn;}},$:()=>root,
+    documentView:{hasPendingChanges:()=>pending,async flush(){pending=false;history.push({sourceStep:{historyToken:'撤销'}});events.push('提交');},invalidateSource(){events.push('刷新');}},
+    async saveDocumentText(step){if(fail)throw Error('版本冲突');events.push(step.historyToken);return {inverse:{historyToken:'重做'}};},
+    updateHistoryButtons(){},renderAll(){},notice(msg){events.push(msg);}});
+  vm.runInContext(section('let historyQueue=','function sidebar(')+'installSourceHistory();',context);
+  const key=async shiftKey=>{
+    let prevented=false;
+    listeners.keydown({type:'keydown',key:'z',metaKey:true,shiftKey,target:{closest:()=>true},preventDefault(){prevented=true;}});
+    assert(prevented);await vm.runInContext('historyQueue',context);
+  };
+  await key(false);assert.deepEqual(events,['提交','撤销','刷新']);
+  fail=true;await context.queueHistory('redo');assert.equal(history.future.length,1);assert.equal(root.inert,false);
+  fail=false;await key(true);assert.deepEqual(events.slice(-2),['重做','刷新']);
+});

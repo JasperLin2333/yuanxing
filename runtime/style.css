@@ -464,7 +464,7 @@ button.doc-pin-fold{position:absolute;right:56px;top:50%;transform:translateY(-5
 .doc-source li li>ul{list-style:circle}
 .doc-source li>ol{list-style:lower-alpha}
 .doc-source ol>li+li{margin-top:6px}
-.doc-source li>span[data-source-line]{display:block;padding:2px 8px;margin-inline:-8px;min-height:1.7em}
+.doc-source li>span[data-source-line]{display:block;min-height:1.7em}
 .doc-source .doc-inline-grid>.doc-cell:last-child>:is(ul,ol):last-child{margin-bottom:0}
 .doc-source .doc-prototype-stage>img{position:absolute!important;margin:0;max-width:none}
 .doc-columns,.doc-inline-grid{container-type:inline-size}
@@ -572,7 +572,8 @@ button.doc-pin-fold{position:absolute;right:56px;top:50%;transform:translateY(-5
 .doc-paper [contenteditable="true"]{outline:none;border-radius:6px;transition:background-color .15s ease,box-shadow .15s ease}
 .doc-title[contenteditable="true"]{padding:4px 8px;margin:-4px -8px 26px}
 .doc-text[contenteditable="true"]:not(blockquote):not(.doc-source),.doc-source :is(h1,h2,h3,h4,h5,h6,p)[contenteditable="true"]{padding-inline:8px;margin-inline:-8px}
-.doc-source li[contenteditable="true"]{padding:2px 8px;margin-inline:-8px}
+/* 父项编辑 span，普通项编辑 li；两者均沿用列表本身的水平缩进。 */
+.doc-source li[contenteditable="true"],.doc-source li>span[data-source-line]{padding-block:2px}
 .doc-paper [contenteditable="true"]:not(blockquote):not(th):not(td):hover:not(:focus){background:#f6f8fa}
 .doc-paper [contenteditable="true"]:not(blockquote):not(th):not(td):focus{background:var(--focus-wash);box-shadow:none;caret-color:var(--focus-text)}
 blockquote.doc-text[contenteditable="true"]:hover:not(:focus){background:#eff5f1}

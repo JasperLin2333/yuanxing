@@ -1472,7 +1472,7 @@ export function createDocumentView(host) {
     if(readingPosition){const position=readingPosition;if(restoreFrame!==null)cancelAnimationFrame(restoreFrame);restoreFrame=requestAnimationFrame(()=>{restoreFrame=null;if(active)outline?.restore(position);});}
   }
   function clearView(){if(outlineFrame!==null){cancelAnimationFrame(outlineFrame);outlineFrame=null;}outline?.dispose();outline=null;bindings.clear();for(const entry of cache.values())entry.dispose?.();cache.clear();root.replaceChildren();signature='';}
-  return {render,flush:flushSources,hasPendingChanges:()=>!!drafts.size||!!sourceFlight,isOutlineOpen:()=>outlineOpen,
+  return {render,invalidateSource(){signature='';},flush:flushSources,hasPendingChanges:()=>!!drafts.size||!!sourceFlight,isOutlineOpen:()=>outlineOpen,
     capturePosition(){return active&&outline?{...outline.capture(),outlineOpen}:readingPosition;},
     restorePosition(position){if(!position||typeof position!=='object')return;readingPosition=position;if(typeof position.outlineOpen==='boolean')outlineOpen=position.outlineOpen;if(active)outline?.restore(position);},
     toggleOutline(){outlineOpen=!outlineOpen;root.classList.toggle('doc-outline-collapsed',!outlineOpen);const sidebar=root.querySelector('.doc-outline');if(sidebar)sidebar.hidden=!outlineOpen;outline?.refresh();},

@@ -380,7 +380,22 @@ export async function createStore(root,{builder,validator,extension}={}){
       }else saved=sha(JSON.stringify(next,null,2)+'\n')===actual.revision?{revision:actual.revision}:await persist();
       return {...saved,model:next};
   });}
-  const deletedLines=new Map();
+  const deletedLines=new Map(),sourceSteps=new Map();
+  // 只记反向行差异，客户端不能提交任意文件快照。相对章节定位允许其他章节独立修改。
+  function rememberSourceStep(file,id,original,patched,block,anchors){
+    if(original===patched.text)return null;
+    const before=original.split('\n'),after=patched.text.split('\n');
+    let start=0,end=0;
+    while(start<before.length&&before[start]===after[start])start++;
+    while(end<Math.min(before.length,after.length)-start&&before.at(-1-end)===after.at(-1-end))end++;
+    const range=documentSourceRange(patched.text,block.section,block.omitHeading);
+    const token=randomUUID(),key=documentSourceKey(block),version=sha(range.text);
+    const rename=patched.rename&&{before:patched.rename.after,after:patched.rename.before};
+    sourceSteps.set(token,{file,id,key,version,offset:start-range.firstLine,rename,anchors,
+      expected:after.slice(start,after.length-end),replacement:before.slice(start,before.length-end)});
+    if(sourceSteps.size>256)sourceSteps.delete(sourceSteps.keys().next().value);
+    return {id,key,version,historyToken:token};
+  }
   async function saveDocumentSource(change){return withProjectLock(async()=>{
     const conflict=()=>Object.assign(new Error('这段需求已在别处修改，当前输入已保留，请让 AI 合并。'),{status:409});
     const actual=await readModel(),block=documentSourceBlocks(actual.model).find(item=>item.id===change.id);
@@ -391,7 +406,15 @@ export async function createStore(root,{builder,validator,extension}={}){
     for(const match of selected.matchAll(/`[^`]*`|!\[[^\]\n]*\]\(([^)\n]+)\)/g))if(match[1]){const relative=path.posix.normalize(path.posix.join(path.posix.dirname(block.path),match[1]));aliases.set('assets/source-'+sha(relative).slice(0,20)+path.extname(relative).toLowerCase(),match[1]);}
     const restore=value=>typeof value==='string'?value.replace(/!\[([^\]\n]*)\]\(([^)\n]+)\)/g,(all,alt,url)=>aliases.has(url)?`![${alt}](${aliases.get(url)})`:all):value;
     let restored;
-    if(change.restoreToken){
+    const step=sourceSteps.get(change.historyToken);
+    if(change.historyToken){
+      if(!step||step.file!==file||step.id!==change.id||step.key!==change.key||step.version!==change.version)throw conflict();
+      const rows=original.split('\n');
+      const start=documentSourceRange(original,block.section,block.omitHeading).firstLine+step.offset;
+      if(start<0||start>rows.length||step.expected.some((row,i)=>rows[start+i]!==row))throw conflict();
+      rows.splice(start,step.expected.length,...step.replacement);
+      restored={text:rows.join('\n'),rename:step.rename};
+    }else if(change.restoreToken){
       const record=deletedLines.get(change.restoreToken);
       if(!record||record.file!==file||record.hash!==sha(original)||record.id!==change.id)throw conflict();
       const lines=original.split('\n');lines.splice(record.index,0,record.raw);
@@ -432,6 +455,19 @@ export async function createStore(root,{builder,validator,extension}={}){
       }
       documentSources[key]=text.replace(/`[^`]*`|!\[[^\]\n]*\]\(([^)\n]+)\)/g,match=>replacements.get(match)||match);
     }
+    // 标题重命名、拆段与合段可能同时改变插图位置。仅反转本次改变的定位字段。
+    const anchors=[],oldBlocks=new Map();
+    walkDocument(actual.model.document.blocks,b=>oldBlocks.set(b.id,b));
+    walkDocument(next.document.blocks,b=>{
+      for(const field of ['placement','folded']){
+        const prior=oldBlocks.get(b.id)?.[field],undo=step?.anchors.find(a=>a.id===b.id&&a.field===field);
+        if(undo){
+          if(JSON.stringify(prior)!==JSON.stringify(undo.expected))throw conflict();
+          b[field]=undo.value;
+        }
+        if(JSON.stringify(prior)!==JSON.stringify(b[field]))anchors.push({id:b.id,field,expected:b[field],value:prior});
+      }
+    });
     // 检查所有引用同一原文的区块，避免一个标题修改悄悄破坏另一处插图。
     const affected=(model,refs)=>{
       const ids=new Set(refs.map(b=>b.id)),blocks=[...refs];
@@ -449,13 +485,15 @@ export async function createStore(root,{builder,validator,extension}={}){
       try{if(JSON.stringify(next)!==JSON.stringify(actual.model))revision=(await writeModel(next,actual.revision)).revision;}
       catch(error){if(await fs.readFile(file,'utf8')===patched.text)await fs.writeFile(file,original);throw error;}
     }finally{await fs.rm(tmp,{force:true});}
-    if(restored)deletedLines.delete(change.restoreToken);
+    if(change.restoreToken)deletedLines.delete(change.restoreToken);
+    if(step)sourceSteps.delete(change.historyToken);
+    const inverse=rememberSourceStep(file,change.id,original,patched,after.find(b=>b.id===change.id),anchors);
     const restoreToken=patched.removedLine===undefined?null:randomUUID();
     if(restoreToken){
       deletedLines.set(restoreToken,{file,id:change.id,index:patched.removedLine,raw:original.split('\n')[patched.removedLine],hash:sha(patched.text)});
       if(deletedLines.size>32)deletedLines.delete(deletedLines.keys().next().value);
     }
-    return {model:next,revision,documentSources,documentSourceVersions,documentImagePaths,beforeVersions,keyChanges,sourceLineShifts,restoreToken};
+    return {model:next,revision,documentSources,documentSourceVersions,documentImagePaths,beforeVersions,keyChanges,sourceLineShifts,restoreToken,inverse};
   });}
   async function upload({type,data}){const allowed={'image/png':'png','image/jpeg':'jpg','image/webp':'webp'};if(!allowed[type]||typeof data!=='string'||!data.startsWith(`data:${type};base64,`))throw new Error('图片格式不支持');const bytes=Buffer.from(data.split(',')[1],'base64');const valid=type==='image/png'?bytes.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10])):type==='image/jpeg'?bytes[0]===255&&bytes[1]===216:bytes.subarray(0,4).toString()==='RIFF'&&bytes.subarray(8,12).toString()==='WEBP';if(!valid)throw new Error('图片内容不正确');await fs.mkdir(path.join(artifact,'assets'),{recursive:true});const relative=`assets/${randomUUID()}.${allowed[type]}`;await fs.writeFile(await safePath(artifact,relative,true),bytes,{flag:'wx'});return {path:relative};}
   async function importClipboard(input){

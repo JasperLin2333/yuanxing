@@ -309,3 +309,43 @@ test('合并段落后跟随第二段的插图定位到合并结果',async t=>{
   assert.equal(next.model.document.blocks[1].placement.after,documentAnchor('甲乙'));
   assert.equal(await fs.readFile(path.join(root,'需求.md'),'utf8'),'## 标题\n甲乙\n');
 });
+
+test('正文误删、画布修改、整行删除依次撤销与重做，原始格式及其他章节保留',async t=>{
+  const {History}=await import('../runtime/core.mjs');
+  const text='## 功能\r\n2. **能力与状态**　语音转写\r\n下一行\r\n## 其他\r\n保持\r\n';
+  const f=await editableProject(t,text),file=path.join(f.root,'需求.md'),history=new History();
+  const first=await f.store.saveDocumentSource(f.change(1,'**能力与状态**　语音转写','****语音'));
+  history.push({sourceStep:first.inverse});
+  history.push(first.model);
+  const moved=clone(first.model);moved.nodes[0].x+=10;
+  const second=await f.store.saveDocumentSource(f.change(2,'下一行','',{version:first.inverse.version,removeLine:true}));
+  history.push({sourceStep:second.inverse});
+  const apply=async direction=>{
+    const entry=(direction==='undo'?history.past:history.future).at(-1);
+    const result=await f.store.saveDocumentSource(entry.sourceStep);
+    history.completeSource(direction,entry,result.inverse);
+    return fs.readFile(file,'utf8');
+  };
+  const saved=await fs.readFile(file,'utf8');
+  await fs.writeFile(file,saved.replace('保持','外部修改'));
+  assert.match(await apply('undo'),/下一行/);
+  assert.deepEqual(history.undo(moved),first.model);
+  assert.equal(await apply('undo'),text.replace('保持','外部修改'));
+  await apply('redo');
+  assert.deepEqual(history.redo(first.model),moved);
+  assert.equal(await apply('redo'),saved.replace('保持','外部修改'));
+  await assert.rejects(f.store.saveDocumentSource(second.inverse),{status:409});
+  await fs.writeFile(file,saved.replace('语音','别处改动'));
+  await assert.rejects(apply('undo'),{status:409});
+  assert.equal(history.past.length,3);
+});
+test('拆段和标题改名可连续反向写回',async t=>{
+  const text='## 功能\n前后\n## 其他\n其他';
+  const f=await editableProject(t,text);
+  const split=await f.store.saveDocumentSource(f.change(1,'前后','前',{structure:'split',right:'后'}));
+  const rename=await f.store.saveDocumentSource(f.change(0,'功能','新标题',{version:split.inverse.version}));
+  const restored=await f.store.saveDocumentSource(rename.inverse);
+  assert.equal(restored.model.document.blocks[0].section,'功能');
+  await f.store.saveDocumentSource(split.inverse);
+  assert.equal(await fs.readFile(path.join(f.root,'需求.md'),'utf8'),text);
+});

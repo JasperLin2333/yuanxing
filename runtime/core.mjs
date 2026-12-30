@@ -1063,6 +1063,14 @@ export class History {
     this.past[this.past.length-1]=entry;
     if(this.group?.snapshot===old)this.group.snapshot=entry;
   }
+  completeSource(direction,entry,inverse){
+    const [from,to]=direction==='undo'?[this.past,this.future]:[this.future,this.past];
+    if(from.at(-1)!==entry||!inverse)throw new Error('正文历史已变化');
+    from.pop();this.group=null;
+    const reverse={sourceStep:inverse};
+    this.sizes.set(reverse,JSON.stringify(reverse).length*2);
+    to.push(reverse);
+  }
   step(model,source,target){
     this.group=null;
     if(!source.length)return model;
@@ -1086,10 +1094,17 @@ export class History {
   }
   undo(model){return this.step(model,this.past,this.future);}
   redo(model){return this.step(model,this.future,this.past);}
-  rebase(base,remote){
-    const past=[];this.future=[];
+  rebase(base,remote,keepFuture=false){
+    const future=this.future;
+    if(keepFuture&&future.length){
+      const past=this.past;
+      this.past=future;this.future=[];this.rebase(base,remote);
+      this.future=this.past;this.past=past;
+    }else this.future=[];
+    const past=[];
     const lookup=(m,table,id)=>table?m[table].find(row=>row.id===id):m;
     for(const snapshot of this.past){
+      if(snapshot.sourceStep){past.push(snapshot);continue;}
       if(snapshot.layoutDelta){
         const fields=snapshot.layoutDelta.filter(([table,id,key])=>{
           const a=lookup(base,table,id),b=lookup(remote,table,id);
