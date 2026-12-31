@@ -1,10 +1,10 @@
 ---
 name: yuanxing
-description: 元形（Yuanxing）：用自然语言进行产品需求设计与原型迭代，复用截图与 HTML，组织流程画布、完整原型和可交互需求文档，导出含结构化数据的离线 HTML。适用于元形工作台项目、新需求规划与原型评审；纯讨论保持只读，不用于生产应用或外部在线文档编辑。Interactive HTML prototyping, flow canvas, living PRD workbench, and screenshot-based incremental UI iteration with single-file offline export.
+description: 元形（Yuanxing）：写代码前，用自然语言快速跑出流程画布、可点击原型和可交互需求文档；支持旧系统截图与 HTML 共存增量迭代，一键导出单文件离线 HTML，内置 30 秒可体验示例。适用于新需求规划、产品原型设计、评审交付与试用体验；纯讨论保持只读，不用于生产应用或外部在线文档编辑。Interactive HTML prototyping, flow canvas, living PRD workbench, and screenshot-based incremental UI iteration with single-file offline export.
 license: MIT
 metadata:
   author: JasperLin2333
-  version: "1.0.15"
+  version: "1.0.16"
 ---
 
 # 元形
@@ -13,6 +13,7 @@ metadata:
 
 ## 按当前意图推进
 
+- **首次试用或快速体验**：用户说“怎么用 / 试用元形 / 看个例子”时，优先在当前目录用内置示例跑通工作台：`init ./yuanxing-demo --template iteration` 后 `open --root ./yuanxing-demo --reuse`，让用户立刻体验流程画布、可点原型和交互文档，并在回复中给出 2 句可直接复制的继续修改示例。用户只给一句话想法想试用（如“画个登录/审批原型试试”）时，先不连环追问细节，直接按默认当前目录做出含 2–3 个核心状态的最小可点原型并打开工作台，让用户先点起来再边看边改。若当前环境缺 Node.js 20+ 或不支持本地命令，直接说明前置条件并给出官网在线体验链接，不空转。
 - **新需求规划或纯讨论**：讨论用户、问题与目标、范围、主流程和取舍；信息足够直接给方案，关键缺口才询问，不检测环境、运行检查或写文件。
 - **已有需求或原型修改**：定位页面、编辑源与正文段落，只读目标和直接依赖；项目含 `artifact/workbench.json`（或用户明确要求使用工作台）时，业务变化同步原型、对应需求及必要画布摘要；无工作台配置的独立原型仅按当地规则修改源文件，不执行 `locate`、`updates` 或画布同步。
 - **方案明确，要求制作**：复用已有组件、风格与项目直接实现；已有工作区或项目目录规范优先，无既定规范时新项目按 `<工作区>/<项目名>/` 组织。用 `init <项目目录> --name "<项目名>"` 初始化 `需求.md` 与 `artifact/`，需要登记工作区时加 `--workspace <工作区.json>`。用户用 AI 做竞品调研、整理客户反馈或访谈记录时，若无既定目录约定，引导归入当前项目的 `调研/` 目录（按需创建，不预建无关空目录），并将确认结论提炼进需求正文。

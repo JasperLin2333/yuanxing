@@ -6,7 +6,9 @@ const RENAMED=new Map(['LICENSE','LIBAVOID-LICENSE','DRAWIO-LICENSE','DRAWIO-NOT
 const supported=new Set(['generic','skillhub','workbuddy']);
 const MARKET_HEADER=`> **在线体验（免安装）**：[完整原型](https://jasperlin2333.github.io/yuanxing/demo/prototype.html) · [流程画布](https://jasperlin2333.github.io/yuanxing/demo/review.html) · [交互文档](https://jasperlin2333.github.io/yuanxing/demo/document.html) · [GitHub 仓库（中英双语）](https://github.com/JasperLin2333/yuanxing)
 >
-> **轻量按需加载**：主指令仅约 **3.5K Tokens**，运行时与参考文档均在需要时局部读取，不占用日常对话上下文。
+> **30 秒上手**：安装后直接对 AI 说 **「试用一下元形，先跑个内置可点示例给我看」**，或 **「用元形做个客户审批原型，先做出主流程并打开工作台」**。Node.js 20+ 零依赖，无需额外模型 API Key。
+
+[![元形交互原型演示：旧列表截图与新增 HTML 表单共存，点击体验完整原型](https://jasperlin2333.github.io/yuanxing/assets/readme-motion.gif)](https://jasperlin2333.github.io/yuanxing/demo/prototype.html)
 
 | 常见痛点 | 元形怎么解决 |
 | --- | --- |
@@ -25,7 +27,7 @@ export function marketplaceSkill(markdown,target){
   const version=markdown.match(/^  version:\s*["']?([^"'\n]+)/m)?.[1],author=markdown.match(/^  author:\s*(.+)/m)?.[1];
   if(!version||!author)throw new Error('Skill 缺少 metadata.version 或 metadata.author');
   const common={version,display_name:'元形 · AI 产品原型工作台'};
-  const fields=target==='workbuddy'?{...common,display_name_en:'Yuanxing',description_zh:'通过自然语言组织流程画布、完整原型和交互式需求文档，导出离线 HTML',description_en:'Design connected prototypes and flexible interactive requirements documents; export offline HTML.',author}:{slug:'yuanxing',...common,displayName:common.display_name,summary:'复用截图和 HTML，用自然语言编排流程、完整原型与交互式需求文档'};
+  const fields=target==='workbuddy'?{...common,display_name_en:'Yuanxing',description_zh:'写代码前先用一句话跑出流程画布、可点原型与交互式 PRD，支持旧截图复用和单文件离线分享（含 30 秒开箱示例）',description_en:'Turn natural language and existing screenshots into clickable prototypes, flow canvases, and interactive PRDs with single-file offline export.',author}:{slug:'yuanxing',...common,displayName:common.display_name,summary:'写代码前先用一句话跑出可点原型、流程画布与交互式 PRD，旧截图直接复用，一键导出离线 HTML'};
   const withFrontmatter=markdown.replace(/^---\n/,()=>`---\n${Object.entries(fields).map(([key,value])=>key+': '+JSON.stringify(value)).join('\n')}\n`);
   const anchor='用户用自然语言表达产品意图，Agent 负责需求设计、页面、交互和交付；工作台支持查看、评审与直接编辑，产品取舍由用户决定。';
   return withFrontmatter.includes(anchor)?withFrontmatter.replace(anchor,`${anchor}\n\n${MARKET_HEADER}`):withFrontmatter;
