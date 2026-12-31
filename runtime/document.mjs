@@ -593,7 +593,7 @@ export function createDocumentOutline({root,paper,nav,toolbar}) {
       const levels=headings.map(heading=>Number(heading.tagName.slice(1))),base=Math.min(...levels);
       nav.replaceChildren();current=null;
       entries=headings.map((target,index)=>{
-        const control=document.createElement('button');control.type='button';control.className='doc-outline-link';control.textContent=target.textContent.trim();control.setAttribute('data-level',String(levels[index]-base));control.style.paddingLeft=(12+Math.min(4,levels[index]-base)*14)+'px';
+        const control=document.createElement('button');control.type='button';control.className='doc-outline-link';control.textContent=target.textContent.trim();control.title=control.textContent;control.setAttribute('data-level',String(levels[index]-base));control.style.paddingLeft=(12+Math.min(4,levels[index]-base)*14)+'px';
         target.id='yuanxing-document-heading-'+index;control.setAttribute('aria-controls',target.id);
         const entry={target,control};
         control.onclick=()=>{const top=target.getBoundingClientRect().top-root.getBoundingClientRect().top+root.scrollTop-offset();root.scrollTo({top:Math.max(0,top),behavior:'instant'});mark(entry);};
